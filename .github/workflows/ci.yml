@@ -16,7 +16,7 @@ jobs:
         run: cargo build
       - name: Test
         run: cargo test
-      - name: Live registry pull (alpine from Docker Hub, rootless)
+      - name: Live registry pulls (alpine and multi-layer python from Docker Hub, rootless)
         run: cargo test --test live_registry -- --ignored
         timeout-minutes: 5
       - name: Clippy

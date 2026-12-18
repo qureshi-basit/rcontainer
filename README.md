@@ -22,9 +22,10 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   `registry:2` at `localhost:5000/...`) are reached over plain HTTP, all others over HTTPS
   (rustls, certificates checked against Mozilla's roots). The flow is tested against a
   scripted fake registry and TLS against a loopback rustls server. An opt-in end-to-end
-  test (`cargo test --test live_registry -- --ignored`) pulls `alpine:3.21` from Docker
-  Hub rootlessly and checks the result. It passed locally on 2026-12-18 in about 9 s. CI
-  runs it too, but no CI pass has been seen from here yet.
+  test (`cargo test --test live_registry -- --ignored`) pulls `alpine:3.21` and the
+  multi-layer `python:3.13-alpine3.21` from Docker Hub rootlessly and checks the results.
+  Both passed locally on 2026-12-18 (about 21 s together). CI runs them too, but no CI
+  pass has been seen from here yet.
   `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
@@ -135,7 +136,8 @@ image, unpack it, run it isolated with limits and networking.
   `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, FIFOs and device
   nodes, a DNS-lookup timeout, Happy Eyeballs connects, refreshing expired pull tokens, and
   rootless writes into lower layers' read-only directories done; the opt-in live Docker Hub
-  pull test passes locally and is wired into CI, and M2 closes once it passes there)
+  pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
+  locally without root and are wired into CI, and M2 closes once they pass there)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)
