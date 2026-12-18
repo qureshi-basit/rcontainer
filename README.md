@@ -37,7 +37,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
   layer tarballs into a temp directory (including file, directory and symlink mtimes, and
   owners: our own ids applied with setuid kept, others' ids skipped without root, and `user.*`
-  xattrs, including binary values, with root-only ones skipped without root). They do not
+  xattrs, including binary values, with root-only ones skipped without root; FIFOs, and
+  device nodes, which are made as root and skipped otherwise). They do not
   need root, network access or namespaces, and run in CI on every push.
 
 What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
@@ -85,7 +86,8 @@ image, unpack it, run it isolated with limits and networking.
     the kernel refuses other users' ids, and entries stay owned by the user unpacking them, as
     with `tar`. Xattrs (PAX `SCHILY.xattr.*`, e.g. `security.capability`) are set with
     `lsetxattr` after the chown, which would clear file capabilities; ones the kernel refuses
-    without root, or the filesystem doesn't support, are skipped. Not yet: device nodes.
+    without root, or the filesystem doesn't support, are skipped. FIFOs are made with
+    `mknod`; device nodes too when we have CAP_MKNOD (root), and are skipped without it.
   - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
     `unpack`. Buffers the whole layer in memory for now.
@@ -122,7 +124,8 @@ image, unpack it, run it isolated with limits and networking.
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
-  `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, and a DNS-lookup
+  `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, FIFOs and device
+  nodes, and a DNS-lookup
   timeout done; an
   opt-in live Docker Hub
   pull test is wired into CI, and M2 closes once it passes there)
