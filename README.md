@@ -163,7 +163,8 @@ image, unpack it, run it isolated with limits and networking.
   decoding gzip from any `io::Read` instead of an in-memory slice, and streaming each
   compressed layer blob to a staging file instead of memory, and verifying `sha512:` blob,
   manifest and `diff_id` digests as well as `sha256:` (unit-tested; no public registry seen
-  serving sha512) done; the opt-in live Docker Hub
+  serving sha512), and applying PAX global (`g`) headers to every later layer entry, done;
+  the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)
