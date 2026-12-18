@@ -607,3 +607,40 @@ place after the chown is checked by reading the code, not by a test.
 **Next step**
 Read the CI result of the live Docker Hub pull. If it passed, mark M2 done. If not, fix what
 its error names. Device nodes stay skipped until unpacking runs as root.
+
+## 2026-12-18 — M2: FIFOs and device nodes when unpacking layers
+
+**What changed**
+- `unpack` now creates tar entry types `6` (FIFO), `3` (char device) and `4` (block device)
+  with `mknod`, declared in a small `extern "C"` block like `utimensat` and `lsetxattr`. The
+  header's devmajor/devminor fields are read for device entries only, and packed into a
+  `dev_t` by a `makedev` that matches glibc's.
+- A device node the kernel refuses (EPERM: no CAP_MKNOD, so not root or in a user namespace)
+  is skipped, like an owner we can't set. FIFOs need no privilege, so their errors are returned.
+- Nodes get the same chown -> xattrs -> chmod order as files. Their mtime is set through
+  `utimensat` on the path (`set_symlink_mtime` is now `set_mtime`), never by opening them.
+- New unit test: a FIFO with its mode, owner and mtime, two device nodes checked only when
+  they exist, and `makedev(1, 3)` compared with the `st_rdev` of the host's own `/dev/null`,
+  so the encoding is checked against the kernel without root. No new crates.
+
+**Why this step**
+I still can't read CI's live pull result from this session, so M2 can't be closed here. The
+old code said FIFOs and device nodes were skipped "since mknod needs root". That was only
+half true, and FIFOs (which some images ship under `/run` or `/var`) were silently missing
+from every rootless pull. This closes the last documented unpacker gap.
+
+**Gotcha worth sharing**
+`mknod(2)` only needs CAP_MKNOD for device nodes. A FIFO (or a plain file, or a socket) is
+fine for anyone, so "mknod needs root" is a myth. A second trap: you can't restore a FIFO's
+mtime the usual way. std's `File::set_modified` needs an open file, and `open()` on a FIFO
+blocks until a writer shows up, so the unpacker would hang forever on the first named pipe.
+Opening a device node can also have side effects (a tape device rewinds). `utimensat` on the
+path does neither.
+
+**Not tested**
+Creating device nodes: that needs root, and tests don't run as root. The test checks them
+only when they were made. The `dev_t` encoding is checked against `/dev/null` without root.
+
+**Next step**
+Read the CI result of the live Docker Hub pull. If it passed, mark M2 done. If not, fix what
+its error names.

@@ -28,8 +28,9 @@ const MAX_META: u64 = 1 << 20;
 /// entry gets its uid and gid, without root entries stay owned by the user unpacking them.
 /// Xattrs (PAX `SCHILY.xattr.<name>`) are restored the same way: those the kernel refuses us
 /// (`security.*` and `trusted.*` without root) or the filesystem doesn't support are skipped.
-/// Device nodes and FIFOs are skipped: they need root. An entry that would be written through
-/// a symlink is rejected rather than resolved, so a hostile layer can't plant `x -> /` and
+/// FIFOs are created. Device nodes are created where the kernel allows it (CAP_MKNOD, so as
+/// root) and skipped otherwise, like an owner we can't set. An entry that would be written
+/// through a symlink is rejected rather than resolved, so a hostile layer can't plant `x -> /` and
 /// then write `x/etc/...`.
 pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
     let mut pending = Pending::default();
@@ -79,6 +80,7 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
                             mtime: time(pending.mtime.unwrap_or(header.mtime))?,
                             uid: id(pending.uid.unwrap_or(header.uid))?,
                             gid: id(pending.gid.unwrap_or(header.gid))?,
+                            rdev: makedev(header.dev_major, header.dev_minor)?,
                             size,
                             link: &link,
                             xattrs: &pending.xattrs,
@@ -111,6 +113,8 @@ struct Header {
     size: u64,
     mtime: u64,
     kind: u8,
+    dev_major: u64,
+    dev_minor: u64,
 }
 
 impl Header {
@@ -139,6 +143,13 @@ impl Header {
                 path = format!("{prefix}/{path}");
             }
         }
+        let kind = b[156];
+        // Only device entries are read: other writers may leave these fields blank or junk.
+        let (dev_major, dev_minor) = if matches!(kind, b'3' | b'4') {
+            (number(&b[329..337])?, number(&b[337..345])?)
+        } else {
+            (0, 0)
+        };
         Ok(Header {
             path,
             link: text(&b[157..257])?,
@@ -147,7 +158,9 @@ impl Header {
             gid: number(&b[116..124])?,
             size: number(&b[124..136])?,
             mtime: number(&b[136..148])?,
-            kind: b[156],
+            kind,
+            dev_major,
+            dev_minor,
         })
     }
 }
@@ -210,6 +223,8 @@ struct Item<'a> {
     mtime: SystemTime,
     uid: u32,
     gid: u32,
+    /// Device number, for character and block device entries.
+    rdev: u64,
     size: u64,
     link: &'a str,
     xattrs: &'a [(String, Vec<u8>)],
@@ -233,9 +248,11 @@ fn extract(
             Err(invalid("non-directory entry for the rootfs itself"))
         };
     }
-    // shortcut: device nodes ('3', '4') and FIFOs ('6') are skipped since mknod needs root;
-    // create them once unpacking runs as root.
-    if !matches!(item.kind, b'0' | b'\0' | b'7' | b'1' | b'2' | b'5') {
+    // Other types (GNU sparse 'S', volume labels 'V', ...) aren't written by image builders.
+    if !matches!(
+        item.kind,
+        b'0' | b'\0' | b'7' | b'1' | b'2' | b'3' | b'4' | b'5' | b'6'
+    ) {
         return Ok(0);
     }
 
@@ -266,7 +283,19 @@ fn extract(
             symlink(item.link, &dest)?;
             owned(lchown(&dest, Some(item.uid), Some(item.gid)))?;
             set_xattrs(&dest, item.xattrs)?;
-            set_symlink_mtime(&dest, item.mtime)?;
+            set_mtime(&dest, item.mtime)?;
+            Ok(0)
+        }
+        b'3' | b'4' | b'6' => {
+            if !make_node(&dest, item.kind, item.rdev)? {
+                return Ok(0);
+            }
+            // Same order as files: chown clears setuid bits and `security.capability`.
+            owned(lchown(&dest, Some(item.uid), Some(item.gid)))?;
+            set_xattrs(&dest, item.xattrs)?;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(item.mode))?;
+            // Not `File::set_modified`: opening a FIFO blocks, and opening a device may act.
+            set_mtime(&dest, item.mtime)?;
             Ok(0)
         }
         b'1' => match Entry::classify(item.link).map_err(invalid)? {
@@ -291,9 +320,10 @@ fn extract(
     }
 }
 
-/// Sets the mtime of the symlink itself, leaving its atime alone. std's `set_modified` needs
-/// an open file, and opening a symlink follows it, so this calls `utimensat` directly.
-fn set_symlink_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+/// Sets the mtime of `path` itself without opening it, leaving its atime alone. std's
+/// `set_modified` needs an open file, and opening a symlink follows it (and a FIFO blocks), so
+/// this calls `utimensat` directly.
+fn set_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
     use std::ffi::{c_char, c_int, c_long, CString};
     use std::os::unix::ffi::OsStrExt;
 
@@ -337,6 +367,56 @@ fn set_symlink_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Creates a character device ('3'), block device ('4') or FIFO ('6') at `path`. Returns
+/// false, having created nothing, when the kernel refuses a device node (EPERM: no CAP_MKNOD,
+/// as without root or in a user namespace); FIFOs need no privilege, so any error is returned.
+fn make_node(path: &Path, kind: u8, rdev: u64) -> io::Result<bool> {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    // `mode_t` is u32 and `dev_t` u64 on Linux (glibc and musl). glibc exports `mknod` as a
+    // symbol since 2.33; older versions only had it as an inline wrapper.
+    extern "C" {
+        fn mknod(path: *const c_char, mode: u32, dev: u64) -> c_int;
+    }
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFBLK: u32 = 0o060000;
+    const S_IFIFO: u32 = 0o010000;
+    const EPERM: i32 = 1;
+
+    let file_type = match kind {
+        b'3' => S_IFCHR,
+        b'4' => S_IFBLK,
+        _ => S_IFIFO,
+    };
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid("NUL in path"))?;
+    // Owner-only until the caller's chmod, so nobody else can open it in between.
+    // SAFETY: `c_path` is NUL-terminated and outlives the call, which only reads it.
+    if unsafe { mknod(c_path.as_ptr(), file_type | 0o600, rdev) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if kind != b'6' && err.raw_os_error() == Some(EPERM) {
+        return Ok(false);
+    }
+    Err(io::Error::new(
+        err.kind(),
+        format!("mknod {}: {err}", path.display()),
+    ))
+}
+
+/// Linux's `dev_t` encoding (glibc's `makedev`): the low 12 bits of the major and low 8 of
+/// the minor sit where 16-bit device numbers had them, and the higher bits go above.
+fn makedev(major: u64, minor: u64) -> io::Result<u64> {
+    let bad = || invalid("tar device number out of range");
+    let major = u64::from(u32::try_from(major).map_err(|_| bad())?);
+    let minor = u64::from(u32::try_from(minor).map_err(|_| bad())?);
+    Ok(((major & 0xffff_f000) << 32)
+        | ((major & 0xfff) << 8)
+        | ((minor & 0xffff_ff00) << 12)
+        | (minor & 0xff))
 }
 
 /// Sets each extended attribute on `path` itself (not a symlink's target). One the kernel
@@ -531,12 +611,18 @@ pub(crate) mod tests {
     pub(crate) struct Tar {
         bytes: Vec<u8>,
         owner: (u32, u32),
+        device: (u32, u32),
     }
 
     impl Tar {
         /// Sets the uid and gid written into the headers of the entries that follow.
         pub(crate) fn owner(mut self, uid: u32, gid: u32) -> Self {
             self.owner = (uid, gid);
+            self
+        }
+        /// Sets the device major and minor written into the headers of the entries that follow.
+        pub(crate) fn device(mut self, major: u32, minor: u32) -> Self {
+            self.device = (major, minor);
             self
         }
         pub(crate) fn entry(
@@ -570,6 +656,9 @@ pub(crate) mod tests {
             h[156] = kind;
             h[157..157 + link.len()].copy_from_slice(link.as_bytes());
             h[257..265].copy_from_slice(b"ustar\x0000");
+            let (major, minor) = self.device;
+            h[329..337].copy_from_slice(format!("{major:07o}\0").as_bytes());
+            h[337..345].copy_from_slice(format!("{minor:07o}\0").as_bytes());
             let sum: u32 = h.iter().map(|&b| u32::from(b)).sum::<u32>() + 8 * 32;
             h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
             self.bytes.extend_from_slice(&h);
@@ -838,6 +927,59 @@ pub(crate) mod tests {
             .file("big", "x\n")
             .bytes();
         assert!(unpack(too_big.as_slice(), root).is_err());
+    }
+
+    #[test]
+    fn makes_fifos_and_the_device_nodes_it_is_allowed_to() {
+        use std::os::unix::fs::FileTypeExt;
+        let tmp = TempDir::new("special");
+        let root = &tmp.0;
+        let me = fs::metadata(root).unwrap();
+        let layer = Tar::default()
+            .owner(me.uid(), me.gid())
+            .entry_at("run/pipe", b'6', b"", "", 0o620, 7_000)
+            .device(1, 3)
+            .entry("dev/null", b'3', b"", "", 0o666)
+            .device(7, 0)
+            .entry("dev/loop0", b'4', b"", "", 0o660)
+            .bytes();
+        unpack(layer.as_slice(), root).unwrap();
+
+        // FIFOs need no privilege. Its mtime is set without opening it (which would block).
+        let pipe = fs::symlink_metadata(root.join("run/pipe")).unwrap();
+        assert!(pipe.file_type().is_fifo());
+        assert_eq!(pipe.mode() & 0o7777, 0o620);
+        assert_eq!(pipe.mtime(), 7_000);
+        assert_eq!((pipe.uid(), pipe.gid()), (me.uid(), me.gid()));
+
+        // Device nodes need CAP_MKNOD: made with the right numbers when we have it, skipped
+        // (not an error) when we don't.
+        let null = fs::metadata("/dev/null").unwrap().rdev();
+        for (path, rdev, is_kind) in [
+            (
+                "dev/null",
+                null,
+                FileTypeExt::is_char_device as fn(&_) -> bool,
+            ),
+            (
+                "dev/loop0",
+                makedev(7, 0).unwrap(),
+                FileTypeExt::is_block_device,
+            ),
+        ] {
+            match fs::symlink_metadata(root.join(path)) {
+                Ok(m) => {
+                    assert!(is_kind(&m.file_type()), "{path}");
+                    assert_eq!(m.rdev(), rdev, "{path}");
+                }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound, "{path}"),
+            }
+        }
+
+        // The encoding agrees with the kernel's own /dev/null (1, 3), even without root.
+        assert_eq!(makedev(1, 3).unwrap(), null);
+        assert_eq!(makedev(0x1234, 0x5_6789).unwrap(), 0x1000_5672_3489);
+        assert!(makedev(1 << 32, 0).is_err());
     }
 
     /// PAX records `"<len> <key>=<value>\n"`, where `<len>` counts the record's own digits.
