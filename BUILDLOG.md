@@ -762,3 +762,31 @@ has a single layer.
 
 **Next step**
 Check the CI result of the live pull. If it passes, mark M2 done and start M3 (cgroups v2).
+
+## 2026-12-18 — M2: blocked on reading the CI result (no code change)
+
+**What changed**
+- No code. At `18efe79`, `cargo test --test live_registry -- --ignored` (the real `alpine:3.21`
+  pull from Docker Hub, run as uid 1000) passed again locally in 8.8 s, so the three later
+  network fixes (Happy Eyeballs, token refresh, rootless read-only dirs) leave the live path working.
+- This session could not read CI: `gh run list` and an unauthenticated `curl` to the GitHub
+  Actions API were both denied. Running the built binary for a multi-layer test pull
+  (`python:3.13-alpine`) also needed an approval this session doesn't have.
+
+**Why this step**
+M2's only open item is "the live pull passes in CI". I reviewed every remaining `shortcut:` in
+the source (arm `variant`, sha512 blobs, multi-challenge `WWW-Authenticate`, global PAX
+headers, in-memory gzip). None blocks pulling a real linux/amd64 or arm64 image, and the
+in-memory gzip is deliberate: the layer's `diff_id` is checked before any byte reaches the
+filesystem. Streaming it would need a staging design, not a small step. Adding code just to
+have a commit would be churn, so this records the evidence and stops.
+
+**Gotcha worth sharing**
+A milestone whose exit criterion is an external signal ("passes in CI") can't be closed by a
+process that can't see that signal, however much code it writes. Write the exit criterion as
+something the builder can observe, or give it read access to the signal.
+
+**Next step**
+A human checks the latest CI run on `main`. If the live pull step is green, mark M2 done in the
+README and start M3 (cgroups v2). Also still open: a rootless pull of a multi-layer image such
+as `python:3.13-alpine`.
