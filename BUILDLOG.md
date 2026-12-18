@@ -890,3 +890,36 @@ subtraction (`out.len() - begin`) covered both, so the second rule was easy to m
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2). The compressed blob is still held in memory; streaming the download itself to
 disk is the follow-up if compressed layers ever outgrow RAM.
+
+## 2026-12-18 — M2: pick the right arm variant from an image index
+
+**What changed**
+- `IndexEntry` now keeps `platform.variant`, and `Manifest::select` takes the host's variant.
+  On 32-bit `arm`, it picks the highest variant the host can run (a v7 CPU runs v5, v6 and
+  v7), falls back to an entry with no variant, and never picks a newer variant or one it
+  can't parse. On every other architecture the variant is ignored, so amd64 and arm64
+  pulls choose the same manifest as before.
+- `manifest::host_variant()` reads the build target's `v6`/`v7`/`v8` target features at
+  compile time and returns `""` off arm. `Registry::resolve` passes it to `select`.
+- New test `arm_picks_the_highest_variant_the_cpu_runs` covers v8/v7/v6 hosts, an unknown
+  host variant (keeps the old first-match behaviour), unmarked fallback entries, a garbage
+  variant, no compatible entry, and ties. fmt, clippy `-D warnings` and 74 tests pass. I
+  have no arm hardware or cross target here, so the arm branch of `host_variant` is not
+  exercised on a real arm build.
+
+**Why this step**
+M2's exit check (a green CI run on `main`) still can't be read from this session: `gh` is
+denied again. Of the remaining `shortcut:` notes, this was the only one that could pull a
+wrong image, not just reject an exotic one: the old code took the first `arm` entry, and a
+v6 CPU (Raspberry Pi Zero/1) handed a v7 image fails on its first v7 instruction. Streaming
+the compressed download to disk would need the HTTP `Transport` to return a body reader,
+which is too big for one step.
+
+**Gotcha worth sharing**
+`Iterator::max_by_key` returns the *last* of several equal maxima, not the first. When
+"first listed wins" is the tie-break you want (it matches what a registry's index order
+means), reverse the iterator before `max_by_key`, or the last v6 entry beats the first one.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2).

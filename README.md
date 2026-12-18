@@ -141,8 +141,9 @@ image, unpack it, run it isolated with limits and networking.
   (token, index, verified blobs), the `pull` command, and saving the image config with
   `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, FIFOs and device
   nodes, a DNS-lookup timeout, Happy Eyeballs connects, refreshing expired pull tokens, and
-  rootless writes into lower layers' read-only directories, and streaming each decompressed
-  layer to a staging file instead of memory done; the opt-in live Docker Hub
+  rootless writes into lower layers' read-only directories, streaming each decompressed
+  layer to a staging file instead of memory, and picking the right `arm/v5|v6|v7` image
+  for a 32-bit arm host (unit-tested only; no arm hardware here) done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)
