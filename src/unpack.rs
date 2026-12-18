@@ -5,7 +5,7 @@
 //! directories are applied against what lower layers left in the rootfs.
 //!
 //! The stream must already be decompressed: OCI's `...layer.v1.tar` media type as is, and
-//! `...tar+gzip` once a decoder is wrapped around the reader.
+//! `...tar+gzip` after [`crate::gzip::gunzip`].
 
 use crate::layer::Entry;
 use std::collections::HashSet;
@@ -403,6 +403,18 @@ mod tests {
 
     fn read(path: PathBuf) -> String {
         fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn unpacks_a_tar_gz_made_by_another_tool() {
+        // `cargo package` output: GNU tar headers, gzip'd by flate2.
+        let gz = include_bytes!("../testdata/fixture-0.1.0.tar.gz");
+        let tmp = TempDir::new("targz");
+        let tar = crate::gzip::gunzip(&gz[..]).unwrap();
+        unpack(tar.as_slice(), &tmp.0).unwrap();
+        let lib = read(tmp.0.join("fixture-0.1.0/src/lib.rs"));
+        assert!(lib.contains("Pack my box with five dozen liquor jugs."));
+        assert!(lib.ends_with("pub const ANSWER: u32 = 42;\n"));
     }
 
     #[test]
