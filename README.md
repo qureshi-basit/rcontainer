@@ -23,14 +23,15 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   (rustls, certificates checked against Mozilla's roots). The flow is tested against a
   scripted fake registry and TLS against a loopback rustls server. An opt-in end-to-end
   test (`cargo test --test live_registry -- --ignored`) pulls `alpine:3.21` from Docker
-  Hub rootlessly and checks the result. CI runs it, but it has not passed on record yet.
+  Hub rootlessly and checks the result. It passed locally on 2026-12-18 in about 9 s. CI
+  runs it too, but no CI pass has been seen from here yet.
   `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 blob digests (FIPS 180-4 vectors and `sha256sum`),
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP and HTTPS
-  servers, refusing untrusted or misnamed certificates, and giving up on a hung name
-  lookup), the
+  servers, refusing untrusted or misnamed certificates, giving up on a hung name
+  lookup, and connecting past a blackholed address without waiting out its timeout), the
   registry pull flow against a scripted fake registry (token, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
@@ -98,8 +99,10 @@ image, unpack it, run it isolated with limits and networking.
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
     on the header section. `get` speaks plain `http://` over `TcpStream` and `https://` over
     rustls (TLS 1.2/1.3, Mozilla roots via `webpki-roots`, host name checked), with 30 s
-    name-resolution (lookup on a helper thread), connect and idle read/write timeouts. It
-    doesn't follow redirects; `registry` does.
+    name-resolution (lookup on a helper thread), connect and idle read/write timeouts.
+    Connects with Happy Eyeballs (RFC 8305): addresses alternate IPv6/IPv4 and a new attempt
+    starts every 250 ms until one connects, so a dead IPv6 route doesn't cost 30 s per
+    address. It doesn't follow redirects; `registry` does.
   - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (anonymous
     Bearer token on the first 401), picks `linux/<host arch>` from an index and returns the
     config and layer descriptors; `blob` downloads one and checks its size and digest; `pull`
@@ -125,10 +128,8 @@ image, unpack it, run it isolated with limits and networking.
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
   `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, FIFOs and device
-  nodes, and a DNS-lookup
-  timeout done; an
-  opt-in live Docker Hub
-  pull test is wired into CI, and M2 closes once it passes there)
+  nodes, a DNS-lookup timeout, and Happy Eyeballs connects done; the opt-in live Docker Hub
+  pull test passes locally and is wired into CI, and M2 closes once it passes there)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)
