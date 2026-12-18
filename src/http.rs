@@ -1,0 +1,367 @@
+//! A minimal std-only HTTP/1.1 client for the registry v2 API (M2).
+//!
+//! The message layer (`write_request`, `read_response`) works over any `Read`/`Write`
+//! stream, so a TLS stream can be dropped in later. `get` connects with a plain
+//! `TcpStream`, which is enough for `http://` registries such as `localhost:5000`.
+//! Every request sends `Connection: close`, so there is no keep-alive state to track.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+
+/// Cap on the status line plus headers: a hostile server cannot make us buffer forever.
+const MAX_HEAD: u64 = 64 * 1024;
+
+/// An `http(s)://host[:port]/path?query` URL, split the way a request needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Url {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    /// Path plus query, always starting with `/`.
+    pub target: String,
+}
+
+impl Url {
+    /// shortcut: no userinfo, fragments or bracketed IPv6 hosts; registries don't need them.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let err = |why: &str| format!("bad URL {s:?}: {why}");
+        let (https, rest) = if let Some(r) = s.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err(err("must start with http:// or https://"));
+        };
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, target) = rest.split_at(split);
+        let target = match target {
+            "" => "/".to_string(),
+            t if t.starts_with('?') => format!("/{t}"),
+            t => t.to_string(),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse().map_err(|_| err("bad port"))?),
+            None => (authority, if https { 443 } else { 80 }),
+        };
+        let host_ok = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+        if host.is_empty() || !host.chars().all(host_ok) {
+            return Err(err("bad host"));
+        }
+        // The target goes on the request line verbatim; no whitespace or control bytes.
+        if target.bytes().any(|b| b <= b' ' || b == 0x7f) || target.contains('#') {
+            return Err(err("bad path"));
+        }
+        Ok(Url {
+            https,
+            host: host.to_string(),
+            port,
+            target,
+        })
+    }
+
+    /// `Host` header value: the port is left out when it is the scheme default.
+    fn host_header(&self) -> String {
+        if self.port == if self.https { 443 } else { 80 } {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// A fully read response. Header names keep the server's case; look them up with `header`.
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// First header named `name`, compared case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Writes a `GET` request for `url` with extra `headers` (e.g. `Accept`, `Authorization`).
+pub fn write_request(mut w: impl Write, url: &Url, headers: &[(&str, &str)]) -> io::Result<()> {
+    let mut req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rcontainer/{}\r\nConnection: close\r\n",
+        url.target,
+        url.host_header(),
+        env!("CARGO_PKG_VERSION")
+    );
+    for (name, value) in headers {
+        // A CR or LF here would let a value (say, a token from the registry) inject headers.
+        if [name, value].iter().any(|s| s.contains(['\r', '\n'])) {
+            return Err(invalid(format!("header {name:?} contains CR/LF")));
+        }
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    req.push_str("\r\n");
+    w.write_all(req.as_bytes())?;
+    w.flush()
+}
+
+/// Reads one response: status line, headers, then a `chunked`, `Content-Length` or
+/// read-to-EOF body.
+pub fn read_response(r: impl BufRead) -> io::Result<Response> {
+    let mut head = r.take(MAX_HEAD);
+    let status_line = read_line(&mut head)?;
+    let mut parts = status_line.splitn(3, ' ');
+    let (version, code) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    if !version.starts_with("HTTP/1.") || code.len() != 3 {
+        return Err(invalid(format!("bad status line {status_line:?}")));
+    }
+    let status: u16 = code
+        .parse()
+        .map_err(|_| invalid(format!("bad status code {code:?}")))?;
+
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(&mut head)?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid(format!("bad header line {line:?}")))?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    let mut r = head.into_inner();
+    let mut resp = Response {
+        status,
+        headers,
+        body: Vec::new(),
+    };
+
+    // RFC 9112 §6.3: these never have a body; Transfer-Encoding beats Content-Length.
+    if (100..200).contains(&status) || status == 204 || status == 304 {
+        return Ok(resp);
+    }
+    if let Some(te) = resp.header("Transfer-Encoding") {
+        if !te.eq_ignore_ascii_case("chunked") {
+            return Err(invalid(format!("unsupported Transfer-Encoding {te:?}")));
+        }
+        resp.body = read_chunked(&mut r)?;
+    } else if let Some(len) = resp.header("Content-Length") {
+        let len: u64 = len
+            .parse()
+            .map_err(|_| invalid(format!("bad Content-Length {len:?}")))?;
+        // Don't preallocate `len`: the server picks it.
+        r.take(len).read_to_end(&mut resp.body)?;
+        if resp.body.len() as u64 != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "body shorter than Content-Length",
+            ));
+        }
+    } else {
+        r.read_to_end(&mut resp.body)?;
+    }
+    Ok(resp)
+}
+
+/// Sends `GET url` over plain TCP and reads the whole response.
+///
+/// shortcut: `https://` is refused until a TLS transport lands (the first crate); no
+/// redirects are followed, so callers see 3xx responses themselves.
+pub fn get(url: &Url, headers: &[(&str, &str)]) -> io::Result<Response> {
+    if url.https {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "https:// needs a TLS transport, not built yet",
+        ));
+    }
+    let stream = TcpStream::connect((url.host.as_str(), url.port))?;
+    write_request(&stream, url, headers)?;
+    read_response(BufReader::new(stream))
+}
+
+/// Decodes a `chunked` body: `<hex size>[;ext]\r\n<data>\r\n` ... `0\r\n<trailers>\r\n`.
+fn read_chunked(r: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_line(&mut r.take(MAX_HEAD))?;
+        let size = line.split(';').next().unwrap_or("").trim();
+        let size = u64::from_str_radix(size, 16)
+            .map_err(|_| invalid(format!("bad chunk size {line:?}")))?;
+        if size == 0 {
+            // Trailers are ignored; read up to the blank line that ends the message.
+            while !read_line(&mut r.take(MAX_HEAD))?.is_empty() {}
+            return Ok(body);
+        }
+        let got = r.take(size).read_to_end(&mut body)?;
+        if got as u64 != size || !read_line(&mut r.take(2))?.is_empty() {
+            return Err(invalid("truncated or malformed chunk".into()));
+        }
+    }
+}
+
+/// Reads one CRLF- (or bare LF-) terminated line as UTF-8, without the terminator.
+fn read_line(r: &mut impl BufRead) -> io::Result<String> {
+    let mut line = String::new();
+    if r.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed mid-line (or line too long)",
+        ));
+    }
+    line.pop();
+    if line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn read(raw: &str) -> io::Result<Response> {
+        read_response(raw.as_bytes())
+    }
+
+    #[test]
+    fn parses_urls() {
+        let u = Url::parse("https://auth.docker.io/token?service=x&scope=y").unwrap();
+        assert_eq!(
+            u,
+            Url {
+                https: true,
+                host: "auth.docker.io".into(),
+                port: 443,
+                target: "/token?service=x&scope=y".into()
+            }
+        );
+        assert_eq!(u.host_header(), "auth.docker.io");
+
+        let u = Url::parse("http://localhost:5000").unwrap();
+        assert_eq!((u.port, u.target.as_str()), (5000, "/"));
+        assert_eq!(u.host_header(), "localhost:5000");
+        assert_eq!(Url::parse("http://h?q=1").unwrap().target, "/?q=1");
+
+        for bad in [
+            "ftp://h/",
+            "http:///x",
+            "http://h:99999/",
+            "http://user@h/",
+            "http://h/a b",
+            "http://h/a\r\nX: y",
+            "http://[::1]/",
+        ] {
+            assert!(Url::parse(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn writes_request_and_rejects_header_injection() {
+        let url = Url::parse("http://localhost:5000/v2/app/manifests/1.0").unwrap();
+        let mut out = Vec::new();
+        write_request(&mut out, &url, &[("Accept", "a/b, c/d")]).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("GET /v2/app/manifests/1.0 HTTP/1.1\r\nHost: localhost:5000\r\n"));
+        assert!(out.contains("\r\nConnection: close\r\nAccept: a/b, c/d\r\n\r\n"));
+
+        let evil = [("Authorization", "Bearer x\r\nX-Evil: 1")];
+        assert!(write_request(io::sink(), &url, &evil).is_err());
+    }
+
+    #[test]
+    fn content_length_body_and_headers() {
+        let r = read(
+            "HTTP/1.1 401 Unauthorized\r\nwww-authenticate:  Bearer realm=\"https://a/t\"\r\n\
+             Content-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
+        assert_eq!(r.status, 401);
+        assert_eq!(
+            r.header("WWW-Authenticate"),
+            Some("Bearer realm=\"https://a/t\"")
+        );
+        assert_eq!(r.body, b"hello");
+        // Bytes past Content-Length belong to nobody and are not read.
+        let r = read("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhello").unwrap();
+        assert_eq!(r.body, b"he");
+    }
+
+    #[test]
+    fn chunked_body_with_extensions_and_trailers() {
+        let r = read(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 999\r\n\r\n\
+             5;name=x\r\nhello\r\nA\r\n, world!!!\r\n0\r\nX-Trailer: 1\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.body, b"hello, world!!!");
+    }
+
+    #[test]
+    fn eof_body_and_bodiless_statuses() {
+        let r = read("HTTP/1.0 200 OK\n\nall of it").unwrap();
+        assert_eq!(r.body, b"all of it");
+        let r = read("HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n").unwrap();
+        assert!(r.body.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_responses() {
+        for bad in [
+            "",
+            "HTTP/2 200 OK\r\n\r\n",
+            "HTTP/1.1 20 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1", // headers never end
+        ] {
+            assert!(read(bad).is_err(), "accepted {bad:?}");
+        }
+        // An endless header section stops at MAX_HEAD instead of eating memory.
+        let endless = format!("HTTP/1.1 200 OK\r\nX: {}", "a".repeat(MAX_HEAD as usize));
+        assert!(read(&endless).is_err());
+    }
+
+    #[test]
+    fn get_over_loopback() {
+        // A one-shot server on 127.0.0.1: real sockets, no network access needed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            let mut reader = BufReader::new(&conn);
+            while reader.read_line(&mut req).unwrap() > 2 {}
+            (&conn)
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            req
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/v2/")).unwrap();
+        let resp = get(&url, &[("Accept", "application/json")]).unwrap();
+        assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
+        let req = server.join().unwrap();
+        assert!(req.starts_with(&format!("GET /v2/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n")));
+        assert!(req.contains("Accept: application/json\r\n"));
+
+        let https = Url::parse("https://registry-1.docker.io/v2/").unwrap();
+        assert_eq!(
+            get(&https, &[]).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+}
