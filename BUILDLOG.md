@@ -821,3 +821,32 @@ only read the filesystem; a panic partway through can't leave shared state half-
 **Next step**
 A human checks the latest CI run on `main`. If the live pull step is green, mark M2 done and
 start M3 (cgroups v2).
+
+## 2026-12-18 — M2: make CI's clippy and fmt gates actually fail the build
+
+**What changed**
+- CI's clippy step now runs `cargo clippy --all-targets -- -D warnings`. Before, warnings
+  were printed and the step still passed.
+- CI's `cargo fmt --check` step lost its `continue-on-error: true`, so unformatted code now
+  fails the job instead of being ignored.
+- Before changing CI, I ran the same commands locally on this branch: `cargo fmt --check` is
+  clean, clippy `-D warnings` finds nothing, and `cargo test` passes (72 tests, plus the 2
+  ignored live tests). The stricter CI shouldn't turn `main` red.
+- No Rust code changed. README now says which gates CI enforces.
+
+**Why this step**
+M2's only open item is a green CI run on `main`, and `gh` is still denied in this session, so
+I can't read it. I can make sure that a green run, when someone does look, means what the
+BUILDLOG claims. Every entry says "fmt, clippy `-D warnings` and tests pass", but CI enforced
+only the tests, so a green badge proved less than it appeared to. The remaining `shortcut:`
+notes (arm `variant`, sha512, multi-challenge auth, global PAX headers) still don't affect
+amd64/arm64 pulls from the big registries, so I left them alone.
+
+**Gotcha worth sharing**
+`cargo clippy` exits 0 on warnings. Only `-D warnings` (or `[lints]` set to `deny`) turns a
+warning into a failing exit code. And `continue-on-error: true` on a step reports the run as
+green even when that step failed. Check your CI's exit codes, not just the badge.
+
+**Next step**
+A human checks the latest CI run on `main`, now with all gates enforced. If it's green, mark
+M2 done in the README and start M3 (cgroups v2).
