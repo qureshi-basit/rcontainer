@@ -46,6 +46,9 @@ impl Reference {
             None => (name_tag, None),
         };
 
+        if name.len() > NAME_MAX {
+            return Err(err(&format!("name is longer than {NAME_MAX} bytes")));
+        }
         // The first component is a registry only if it looks like a host: Docker's rule.
         let (registry, repository) = match name.split_once('/') {
             Some((host, rest)) if host.contains(['.', ':']) || host == "localhost" => {
@@ -58,6 +61,7 @@ impl Reference {
         } else {
             registry
         };
+        validate_registry(&registry).map_err(|e| err(&e))?;
         validate_repository(&repository).map_err(|e| err(&e))?;
         let repository = if registry == DEFAULT_REGISTRY && !repository.contains('/') {
             format!("library/{repository}")
@@ -107,24 +111,56 @@ impl fmt::Display for Reference {
     }
 }
 
-/// shortcut: allows `a..b` and `a-_b`, which the distribution grammar rejects; tighten if a
-/// registry ever disagrees with us about a name.
+/// The distribution spec's cap on `[registry/]repository`, as written by the user.
+const NAME_MAX: usize = 255;
+
+/// `path-component := [a-z0-9]+ (separator [a-z0-9]+)*`, where
+/// `separator := [_.] | __ | [-]+` (distribution/reference grammar).
 fn validate_repository(repo: &str) -> Result<(), String> {
     if repo.is_empty() {
         return Err("empty repository".into());
     }
-    let alnum = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     for part in repo.split('/') {
-        let ok_chars = part
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
-        if !ok_chars || !alnum(part.as_bytes().first()) || !alnum(part.as_bytes().last()) {
+        let b = part.as_bytes();
+        let ends_ok = b.first().is_some_and(alnum) && b.last().is_some_and(alnum);
+        // Splitting on alphanumerics leaves the separator runs (and empty slices between letters).
+        let seps_ok = b
+            .split(alnum)
+            .all(|sep| matches!(sep, b"." | b"_" | b"__") || sep.iter().all(|&c| c == b'-'));
+        if !ends_ok || !seps_ok {
             return Err(format!(
-                "repository component {part:?} must be lowercase alphanumerics separated by '.', '_' or '-'"
+                "repository component {part:?} must be lowercase alphanumerics joined by \
+                 '.', '_', '__' or dashes"
             ));
         }
     }
     Ok(())
+}
+
+/// `domain := label ('.' label)* (':' port)?`, `label := [a-zA-Z0-9] ([a-zA-Z0-9-]* [a-zA-Z0-9])?`.
+/// The registry becomes the host of every request URL, so nothing else may get through.
+/// Bracketed IPv6 hosts are rejected because `http::Url` cannot parse them.
+fn validate_registry(registry: &str) -> Result<(), String> {
+    let (host, port) = match registry.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (registry, None),
+    };
+    let label_ok = |l: &str| {
+        let b = l.as_bytes();
+        b.first().is_some_and(u8::is_ascii_alphanumeric)
+            && b.last().is_some_and(u8::is_ascii_alphanumeric)
+            && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-')
+    };
+    // `u16::from_str` accepts a leading '+', so check the digits first.
+    let port_ok = port.is_none_or(|p| {
+        p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0)
+    });
+    if host.split('.').all(label_ok) && port_ok {
+        Ok(())
+    } else {
+        Err(format!("bad registry host {registry:?}"))
+    }
 }
 
 fn validate_tag(tag: &str) -> Result<(), String> {
@@ -262,5 +298,52 @@ mod tests {
         ] {
             assert!(Reference::parse(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn repository_separators_follow_the_distribution_grammar() {
+        for good in ["a.b", "a_b", "a__b", "a-b", "a---b", "a.b_c-d/e__f", "0x/1"] {
+            assert_eq!(p(&format!("ghcr.io/{good}")).repository, good);
+        }
+        for bad in [
+            "a..b", "a-_b", "a_-b", "a___b", "a._b", "a.-b", "a/.b", "a/b_",
+        ] {
+            assert!(Reference::parse(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn registry_must_be_a_host_and_optional_port() {
+        for good in [
+            "my-reg.example.com:443",
+            "10.0.0.1:5000",
+            "Reg.IO",
+            "localhost:1",
+        ] {
+            assert_eq!(p(&format!("{good}/app")).registry, good);
+        }
+        for bad in [
+            "bad_host.io/app",
+            "-host.io/app",
+            "host-.io/app",
+            "host..io/app",
+            "ho st.io/app",
+            "a?b.io/app",
+            "host.io:/app",
+            "host.io:0/app",
+            "host.io:65536/app",
+            "host.io:+80/app",
+            "host.io:80:80/app",
+            "[::1]:5000/app",
+        ] {
+            assert!(Reference::parse(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn caps_the_name_at_255_bytes() {
+        let at = format!("ghcr.io/{}", "a".repeat(NAME_MAX - "ghcr.io/".len()));
+        assert!(Reference::parse(&format!("{at}:tag")).is_ok());
+        assert!(Reference::parse(&format!("{at}a")).is_err());
     }
 }

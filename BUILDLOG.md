@@ -991,3 +991,33 @@ comes from the server, and `ffffffffffffffff` makes the addition wrap.
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2).
+
+## 2026-12-18 — M2: check image names against the distribution grammar
+
+**What changed**
+- `validate_repository` now follows distribution/reference's `path-component` rule exactly:
+  alphanumeric runs joined by `.`, `_`, `__` or any run of `-`. Before, any mix of `._-` in the
+  middle was accepted, so `a..b`, `a-_b` and `a___b` parsed and only failed later at the registry.
+- New `validate_registry`: the registry part must be dot-separated host labels
+  (`[A-Za-z0-9]`, inner `-`) with an optional port of 1-65535. Before, anything that contained a
+  `.` or `:` was taken as the host, so `a?b.io/app` or `ho st.io/app` went into the request URL.
+  Bracketed IPv6 hosts are refused up front because `http::Url` can't parse them.
+- Names longer than 255 bytes (`[registry/]repository`, as typed) are rejected, the spec's limit.
+- Three new tests cover separators, hosts and ports, and the length limit at and one past 255.
+  fmt, clippy `-D warnings` and 81 tests pass.
+
+**Why this step**
+M2's exit check (a green CI run on `main`) still can't be read from this session (`gh` is
+denied). This was the last `shortcut:` at a user-input trust boundary: the registry string from
+the command line became a URL host with no check of its own.
+
+**Gotcha worth sharing**
+`"+80".parse::<u16>()` is `Ok(80)`: Rust's integer `FromStr` accepts a leading `+`. A port
+check that relies on `parse` alone lets `host:+80` through. Check that every byte is an ASCII
+digit first. Also, `<[u8]>::split(is_alnum)` is a neat way to validate a separator grammar: it
+returns exactly the runs *between* alphanumerics, so each slice must be empty or one allowed
+separator.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2).
