@@ -21,8 +21,10 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   be missing or empty. Loopback registries (e.g. a local
   `registry:2` at `localhost:5000/...`) are reached over plain HTTP, all others over HTTPS
   (rustls, certificates checked against Mozilla's roots). The flow is tested against a
-  scripted fake registry and TLS against a loopback rustls server; neither has been
-  tested against a live registry yet. `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
+  scripted fake registry and TLS against a loopback rustls server. An opt-in end-to-end
+  test (`cargo test --test live_registry -- --ignored`) pulls `alpine:3.21` from Docker
+  Hub rootlessly and checks the result. CI runs it, but it has not passed on record yet.
+  `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 blob digests (FIPS 180-4 vectors and `sha256sum`),
@@ -111,8 +113,8 @@ image, unpack it, run it isolated with limits and networking.
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
-  `diff_id` checks, and restoring file/dir/symlink mtimes done; a check against a live registry
-  next)
+  `diff_id` checks, and restoring file/dir/symlink mtimes done; an opt-in live Docker Hub
+  pull test is wired into CI, and M2 closes once it passes there)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)

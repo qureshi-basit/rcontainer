@@ -473,3 +473,37 @@ A live registry pull, same as before. `Timespec` uses `long` fields, which match
 **Next step**
 Run `rcontainer pull alpine:3.21` against a live registry (somewhere the binary is allowed
 to reach the network) and close M2 if it works.
+
+## 2026-12-18 — M2: opt-in live Docker Hub pull test, run in CI
+
+**What changed**
+- New integration test `tests/live_registry.rs` pulls `alpine:3.21` from Docker Hub through
+  `Registry::pull`, the same path `rcontainer pull` uses (token, index, CDN redirect over TLS,
+  digest and `diff_id` checks, gunzip, unpack). It checks the config's `os`,
+  `etc/alpine-release`, the `bin/sh -> /bin/busybox` symlink and busybox's exec bits.
+- It is `#[ignore]`d, so plain `cargo test` still needs no network (61 passed, 1 ignored).
+- CI runs it as its own step (`cargo test --test live_registry -- --ignored`), capped at
+  5 minutes, so the live check happens on every push on a runner that has network access.
+
+**Why this step**
+The live pull is the last open M2 item, and three sessions in a row couldn't do it by hand
+because this sandbox won't run the built binary. Writing it as a test moves the check to a
+place that can run it (CI) and keeps it running after M2 closes.
+
+**Gotcha worth sharing**
+A binary you can't run is often a library you can test. `rcontainer pull` is a thin wrapper
+over `Registry::pull`, so the end-to-end check didn't need the binary, just an integration
+test. Mark it `#[ignore = "needs network ..."]`, not `#[cfg(feature)]`: it still compiles
+(and clippy still checks it) on every build, it can't rot unnoticed, and
+`cargo test -- --ignored` picks it up without a feature flag.
+
+**Not tested**
+The live test itself did not finish here: it ran for 15 minutes with no output and I stopped
+it. The client's connect and read timeouts are 30 s, so the most likely cause is this
+sandbox's network, where name resolution has no timeout (an existing, documented shortcut).
+That is a guess I didn't confirm. M2 stays open until the CI step passes.
+
+**Next step**
+Check the CI result of the live step. If it passes, mark M2 done. If it fails, the error
+message names the failing request. Either way, a resolver timeout (resolve on a helper
+thread with a deadline) would turn a silent DNS hang into an error.
