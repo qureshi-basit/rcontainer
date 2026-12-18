@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
 use rcontainer::auth::{
-    credential_helper_get, docker_config_auth, docker_credential_helper, helper_server_url,
+    credential_helper_get, docker_config_auth, docker_credential_helper, helper_server_url, Login,
 };
 use rcontainer::reference::Reference;
 use rcontainer::registry::Registry;
@@ -105,7 +105,7 @@ fn pull(image: Reference, dest: &Path) -> std::io::Result<()> {
 /// The `docker login` credentials for `registry` from `$DOCKER_CONFIG/config.json` (default
 /// `~/.docker/config.json`), or `None` when there is no such file or entry. A login kept in
 /// a credential helper (`credHelpers`/`credsStore`) is asked for first.
-fn saved_login(registry: &str) -> std::io::Result<Option<String>> {
+fn saved_login(registry: &str) -> std::io::Result<Option<Login>> {
     let dir = match (std::env::var_os("DOCKER_CONFIG"), std::env::var_os("HOME")) {
         (Some(dir), _) => PathBuf::from(dir),
         (None, Some(home)) => Path::new(&home).join(".docker"),
