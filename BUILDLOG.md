@@ -191,3 +191,34 @@ The HTTPS client (the first crate) and `rcontainer pull <ref> <dir>`: fetch the 
 `ACCEPT`, pick `linux`/`host_architecture()`, fetch the manifest, then for each layer
 download the blob, check its sha256, `gunzip` it and `unpack` it. Verifying the sha256
 needs a hash, either written by hand like DEFLATE or taken from a crate.
+
+## 2026-12-18 — M2: verify blob digests with std-only SHA-256
+
+**What changed**
+- New `src/digest.rs`: a streaming FIPS 180-4 SHA-256 (`Sha256::update`/`finish`, about 120
+  lines without tests). It implements `io::Write`, so `io::copy(&mut body, &mut hasher)`
+  hashes a blob while it downloads.
+- `verify(expected, bytes)` runs the digest through the same `validate_digest` as references
+  and manifests, then compares. It refuses `sha512:` digests outright instead of passing them
+  unchecked.
+- 4 new tests, 41 in total: the FIPS vectors (empty, `abc`, the 56-byte two-block case, a
+  million `a`s), every split point of a 200-byte stream, and the gzip fixture checked against
+  the system `sha256sum`. Still no crates.
+
+**Why this step**
+The previous entry said `pull` needs a hash to check each blob. Without it, a registry or
+proxy could serve any bytes and `gunzip`/`unpack` would trust them. The cargo registry cache
+here is still empty, so the `sha2` crate couldn't be built offline. SHA-256 is short and
+fully specified, with official test vectors, so writing it is reasonable.
+
+**Gotcha worth sharing**
+The SHA-256 bug that's easy to miss is in the padding, not the rounds. After the `0x80` byte
+you need 8 bytes for the length. If more than 55 bytes are already in the last block, they
+don't fit, and the padding spills into a whole extra block. The NIST 56-byte vector
+(`abcdbcdecdef...nopq`) exists to catch exactly this, and `"abc"` alone won't. A test that
+splits one input at every offset and checks the streaming hash against the one-shot hash
+catches the matching bug in buffering.
+
+**Next step**
+The HTTPS client (first crate) and `rcontainer pull <ref> <dir>`: index -> manifest -> for each
+layer, download into a `Sha256`, `verify`, `gunzip`, `unpack`.
