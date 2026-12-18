@@ -42,7 +42,9 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   xattrs, including binary values, with root-only ones skipped without root; FIFOs, and
   device nodes, which are made as root and skipped otherwise; and later layers changing a
   lower layer's read-only directory without root). They do not
-  need root, network access or namespaces, and run in CI on every push.
+  need root, network access or namespaces, and run in CI on every push and pull request,
+  alongside `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`; any of
+  them failing fails the build.
 
 What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
 cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
@@ -137,7 +139,8 @@ image, unpack it, run it isolated with limits and networking.
   nodes, a DNS-lookup timeout, Happy Eyeballs connects, refreshing expired pull tokens, and
   rootless writes into lower layers' read-only directories done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
-  locally without root and are wired into CI, and M2 closes once they pass there)
+  locally without root and are wired into CI, which now also fails on clippy warnings and
+  unformatted code; M2 closes once a CI run on `main` is seen green)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)
