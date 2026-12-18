@@ -1021,3 +1021,34 @@ separator.
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2).
+
+## 2026-12-18 — M2: decode gzip from any reader, not an in-memory slice
+
+**What changed**
+- `gzip::gunzip_to` now takes `impl Read` instead of `&[u8]`, wrapped in a `BufReader`. The bit
+  reader pulls bytes through `fill_buf`/`consume`; stored blocks are copied a buffer at a time.
+- `gunzip` no longer copies its whole input into a `Vec` first.
+- Header FNAME/FCOMMENT fields are skipped byte by byte instead of searched for in a slice, so
+  a hostile multi-GB file name costs no memory.
+- New test feeds a dynamic, a 20 KB stored and a fixed member through a reader that returns
+  one byte per `read`, plus truncation and trailing-junk cases. fmt, clippy `-D warnings` and
+  82 tests pass.
+
+**Why this step**
+M2's exit check (a green CI run on `main`) still can't be read from this session (`gh` is
+denied). This was the last memory `shortcut:` on the layer path: decompressed output already
+streamed to disk, but the compressed input had to be one slice. Now the decoder can sit
+directly on a socket, which is what a streaming blob download needs.
+
+**Gotcha worth sharing**
+Moving a decoder from `&[u8]` to a reader changes how it knows it's done. With a slice,
+"another gzip member follows?" was `pos == data.len()`. With a reader it's
+`input.fill_buf()?.is_empty()`, and that only works because the bit reader never reads ahead:
+it holds fewer than 8 bits between calls, so when the last block ends the stream sits exactly
+on the trailer. A bit reader that prefetched 4 or 8 bytes for speed would swallow the CRC
+before the trailer check ran.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2). Otherwise: stream blob bodies from `http` through SHA-256 into `gunzip_to`,
+so a pull no longer holds one compressed layer in memory.

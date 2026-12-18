@@ -4,27 +4,24 @@
 //! The Huffman decoder follows the canonical-code approach of zlib's `puff.c`: codes are
 //! decoded one bit at a time from per-length counts, which is short and easy to check.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 /// Decompresses a gzip stream into memory; see [`gunzip_to`].
-pub fn gunzip(mut input: impl Read) -> io::Result<Vec<u8>> {
-    let mut data = Vec::new();
-    input.read_to_end(&mut data)?;
+pub fn gunzip(input: impl Read) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    gunzip_to(&data, &mut out)?;
+    gunzip_to(input, &mut out)?;
     Ok(out)
 }
 
-/// Decompresses a gzip stream (one or more concatenated members) into `out`, verifying each
-/// member's CRC-32 and length. Returns the number of bytes written.
+/// Decompresses a gzip stream (one or more concatenated members) from `input` into `out`,
+/// verifying each member's CRC-32 and length. Returns the number of bytes written.
 ///
-/// Only the last 32 KiB of output (DEFLATE's maximum back-reference distance) is kept in
-/// memory, so a multi-GB layer can be decoded straight to disk. On error, `out` may already
-/// hold a prefix of the data: callers must not trust it until this returns `Ok`.
-///
-/// shortcut: the compressed input is a slice, held in memory by the caller; read it through
-/// a buffered `Read` if compressed layers outgrow RAM too.
-pub fn gunzip_to(data: &[u8], out: &mut impl Write) -> io::Result<u64> {
+/// Both sides stream: `input` is read through a small buffer, and only the last 32 KiB of
+/// output (DEFLATE's maximum back-reference distance) is kept, so a multi-GB layer can go
+/// from a socket or file straight to disk. On error, `out` may already hold a prefix of the
+/// data: callers must not trust it until this returns `Ok`.
+pub fn gunzip_to(input: impl Read, out: &mut impl Write) -> io::Result<u64> {
+    let mut input = BufReader::new(input);
     let mut window = Window {
         out,
         buf: Vec::with_capacity(FLUSH_AT + 258),
@@ -32,11 +29,10 @@ pub fn gunzip_to(data: &[u8], out: &mut impl Write) -> io::Result<u64> {
         len: 0,
     };
     let mut total = 0;
-    let mut pos = 0;
     loop {
-        pos = member(data, pos, &mut window)?;
+        member(&mut input, &mut window)?;
         total += window.len;
-        if pos == data.len() {
+        if input.fill_buf()?.is_empty() {
             return Ok(total);
         }
     }
@@ -114,15 +110,15 @@ impl<W: Write> Window<'_, W> {
     }
 }
 
-/// Decodes the gzip member at `data[start..]` into `out`, returning where the next one starts.
-fn member<W: Write>(data: &[u8], start: usize, out: &mut Window<W>) -> io::Result<usize> {
+/// Decodes the gzip member at the start of `input` into `out`, leaving `input` just past it.
+fn member<W: Write>(input: &mut impl BufRead, out: &mut Window<W>) -> io::Result<()> {
     out.len = 0;
     let mut bits = Bits {
-        data,
-        pos: header(data, start)?,
+        input,
         buf: 0,
         n: 0,
     };
+    header(&mut bits)?;
     loop {
         let last = bits.need(1)? == 1;
         match bits.need(2)? {
@@ -142,10 +138,8 @@ fn member<W: Write>(data: &[u8], start: usize, out: &mut Window<W>) -> io::Resul
         }
     }
     // The unused bits of the last byte are padding; the trailer starts at the next byte.
-    let pos = bits.pos;
-    let trailer = data.get(pos..pos + 8).ok_or_else(truncated)?;
-    let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+    let crc = bits.u32_le()?;
+    let size = bits.u32_le()?;
     let (actual_crc, actual_size) = out.finish_member()?;
     if actual_crc != crc {
         return Err(invalid("gzip: CRC-32 mismatch"));
@@ -153,16 +147,19 @@ fn member<W: Write>(data: &[u8], start: usize, out: &mut Window<W>) -> io::Resul
     if actual_size != size {
         return Err(invalid("gzip: length mismatch"));
     }
-    Ok(pos + 8)
+    Ok(())
 }
 
-/// Skips a gzip member header, returning the offset of the DEFLATE data.
-fn header(data: &[u8], start: usize) -> io::Result<usize> {
+/// Reads past a gzip member header, up to the start of the DEFLATE data.
+fn header(bits: &mut Bits<impl BufRead>) -> io::Result<()> {
     const FHCRC: u8 = 2;
     const FEXTRA: u8 = 4;
     const FNAME: u8 = 8;
     const FCOMMENT: u8 = 16;
-    let fixed = data.get(start..start + 10).ok_or_else(truncated)?;
+    let mut fixed = [0; 10];
+    for b in &mut fixed {
+        *b = bits.byte()?;
+    }
     if fixed[..3] != [0x1f, 0x8b, 8] {
         return Err(invalid("gzip: bad magic or compression method"));
     }
@@ -170,37 +167,73 @@ fn header(data: &[u8], start: usize) -> io::Result<usize> {
     if flags & 0xe0 != 0 {
         return Err(invalid("gzip: reserved header flags set"));
     }
-    let mut pos = start + 10;
     if flags & FEXTRA != 0 {
-        let len = data.get(pos..pos + 2).ok_or_else(truncated)?;
-        pos += 2 + usize::from(u16::from_le_bytes([len[0], len[1]]));
+        let len = u16::from_le_bytes([bits.byte()?, bits.byte()?]);
+        bits.skip(usize::from(len))?;
     }
     for flag in [FNAME, FCOMMENT] {
         if flags & flag != 0 {
-            let rest = data.get(pos..).ok_or_else(truncated)?;
-            pos += rest.iter().position(|&b| b == 0).ok_or_else(truncated)? + 1;
+            // Skipped byte by byte, not collected: a hostile name can't grow memory.
+            while bits.byte()? != 0 {}
         }
     }
     if flags & FHCRC != 0 {
-        pos += 2; // header CRC: the CRC-32 of the data already protects what we use
+        bits.skip(2)?; // header CRC: the CRC-32 of the data already protects what we use
     }
-    Ok(pos)
+    Ok(())
 }
 
-/// LSB-first bit reader over a byte slice. Between calls fewer than 8 bits are buffered,
-/// so `pos` is always the next whole byte after the bits consumed so far.
-struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize,
+/// LSB-first bit reader over a buffered stream. Between calls fewer than 8 bits are held,
+/// so the stream is always at the next whole byte after the bits consumed so far.
+struct Bits<R> {
+    input: R,
     buf: u32,
     n: u32,
 }
 
-impl Bits<'_> {
+impl<R: BufRead> Bits<R> {
+    /// The next whole byte of the stream; any buffered bits must already be discarded.
+    fn byte(&mut self) -> io::Result<u8> {
+        let byte = *self.input.fill_buf()?.first().ok_or_else(truncated)?;
+        self.input.consume(1);
+        Ok(byte)
+    }
+
+    fn u32_le(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes([
+            self.byte()?,
+            self.byte()?,
+            self.byte()?,
+            self.byte()?,
+        ]))
+    }
+
+    /// Passes the next `len` whole bytes to `each`, a buffer's worth at a time.
+    fn chunks(
+        &mut self,
+        mut len: usize,
+        mut each: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while len > 0 {
+            let avail = self.input.fill_buf()?;
+            if avail.is_empty() {
+                return Err(truncated());
+            }
+            let k = avail.len().min(len);
+            each(&avail[..k])?;
+            self.input.consume(k);
+            len -= k;
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, len: usize) -> io::Result<()> {
+        self.chunks(len, |_| Ok(()))
+    }
+
     fn need(&mut self, count: u32) -> io::Result<u32> {
         while self.n < count {
-            let byte = *self.data.get(self.pos).ok_or_else(truncated)?;
-            self.pos += 1;
+            let byte = self.byte()?;
             self.buf |= u32::from(byte) << self.n;
             self.n += 8;
         }
@@ -212,19 +245,15 @@ impl Bits<'_> {
 }
 
 /// Copies a stored (uncompressed) block, which starts at the next byte boundary.
-fn stored<W: Write>(bits: &mut Bits, out: &mut Window<W>) -> io::Result<()> {
+fn stored<W: Write>(bits: &mut Bits<impl BufRead>, out: &mut Window<W>) -> io::Result<()> {
     bits.buf = 0;
     bits.n = 0;
-    let p = bits.pos;
-    let h = bits.data.get(p..p + 4).ok_or_else(truncated)?;
-    let len = u16::from_le_bytes([h[0], h[1]]);
-    if len != !u16::from_le_bytes([h[2], h[3]]) {
+    let len = u16::from_le_bytes([bits.byte()?, bits.byte()?]);
+    let nlen = u16::from_le_bytes([bits.byte()?, bits.byte()?]);
+    if len != !nlen {
         return Err(invalid("deflate: stored block length check failed"));
     }
-    let end = p + 4 + usize::from(len);
-    out.extend(bits.data.get(p + 4..end).ok_or_else(truncated)?)?;
-    bits.pos = end;
-    Ok(())
+    bits.chunks(usize::from(len), |chunk| out.extend(chunk))
 }
 
 /// A canonical Huffman code: how many codes have each bit length, and the symbols ordered
@@ -264,7 +293,7 @@ impl Huffman {
         Ok(Huffman { counts, symbols })
     }
 
-    fn decode(&self, bits: &mut Bits) -> io::Result<u16> {
+    fn decode(&self, bits: &mut Bits<impl BufRead>) -> io::Result<u16> {
         // `first` is the first code of the current length and `index` its position in
         // `symbols`; Huffman codes are packed MSB-first, so we grow `code` a bit at a time.
         let (mut code, mut first, mut index) = (0, 0, 0);
@@ -290,7 +319,7 @@ fn fixed_codes() -> io::Result<(Huffman, Huffman)> {
 }
 
 /// Reads the code-length-encoded Huffman tables at the start of a dynamic block (3.2.7).
-fn dynamic_codes(bits: &mut Bits) -> io::Result<(Huffman, Huffman)> {
+fn dynamic_codes(bits: &mut Bits<impl BufRead>) -> io::Result<(Huffman, Huffman)> {
     const ORDER: [usize; 19] = [
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ];
@@ -351,7 +380,7 @@ const DIST_EXTRA: [u32; 30] = [
 
 /// Decodes literals and (length, distance) back-references until end-of-block.
 fn codes<W: Write>(
-    bits: &mut Bits,
+    bits: &mut Bits<impl BufRead>,
     out: &mut Window<W>,
     lit: &Huffman,
     dist: &Huffman,
@@ -560,7 +589,10 @@ mod tests {
         assert!(data.len() > 2 * FLUSH_AT);
 
         let mut out = Vec::new();
-        assert_eq!(gunzip_to(&gz, &mut out).unwrap(), data.len() as u64);
+        assert_eq!(
+            gunzip_to(gz.as_slice(), &mut out).unwrap(),
+            data.len() as u64
+        );
         assert!(out == data, "streamed output differs");
 
         // A second member is checked on its own: its CRC and length restart, and it may
@@ -574,6 +606,42 @@ mod tests {
         }]);
         let err = gunzip([gz, reach_back].concat().as_slice()).unwrap_err();
         assert!(err.to_string().contains("distance"), "{err}");
+    }
+
+    /// A reader that returns at most one byte per `read`, like a slow socket.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.len().min(buf.len()).min(1);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn decodes_input_that_arrives_a_byte_at_a_time() {
+        // A dynamic-Huffman member with FNAME, a stored member bigger than BufReader's 8 KiB
+        // buffer, and a fixed member: every header, block and trailer straddles reads.
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+        let stream = [FIXTURE, &stored_member(&[b"ab", &big]), &HELLO].concat();
+        let expected = gunzip(stream.as_slice()).unwrap();
+        assert_eq!(gunzip(Trickle(&stream)).unwrap(), expected);
+        assert!(expected.ends_with(b"hello"));
+
+        // Truncation is still reported as such when the bytes run out mid-read.
+        let cut = &stream[..stream.len() - 4];
+        assert!(gunzip(Trickle(cut))
+            .unwrap_err()
+            .to_string()
+            .contains("truncated"));
+        // Trailing garbage after a member is parsed as a member and refused.
+        let junk = [&HELLO[..], b"junk"].concat();
+        assert!(gunzip(Trickle(&junk))
+            .unwrap_err()
+            .to_string()
+            .contains("truncated"));
     }
 
     #[test]

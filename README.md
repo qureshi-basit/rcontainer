@@ -38,7 +38,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`, and a ~300 KB stream of
-  full-32 KiB back-references decoded through the streaming window) and unpacking
+  full-32 KiB back-references decoded through the streaming window, and input fed one byte
+  per `read`) and unpacking
   layer tarballs into a temp directory (including file, directory and symlink mtimes, and
   owners: our own ids applied with setuid kept, others' ids skipped without root, and `user.*`
   xattrs, including binary values, with root-only ones skipped without root; FIFOs, and
@@ -103,7 +104,9 @@ image, unpack it, run it isolated with limits and networking.
     pulls don't fail with `EACCES` where root would pass.
   - `gzip` — `gunzip_to` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) into any `io::Write`, keeping only DEFLATE's 32 KiB window of
-    output in memory, and checks CRC-32 and length. The compressed input is still a slice.
+    output in memory, and checks CRC-32 and length. The compressed input is any `io::Read`,
+    read through an 8 KiB buffer, so neither side has to fit in memory. (`registry` still
+    downloads each compressed blob into memory before decoding it.)
   - `digest` — std-only SHA-256 (`Sha256` is an `io::Write`, so a blob can be hashed as it
     streams) and `verify(digest, bytes)`, which checks a downloaded blob against its
     descriptor's `sha256:` digest. sha512 digests are refused for now.
@@ -151,7 +154,8 @@ image, unpack it, run it isolated with limits and networking.
   for a 32-bit arm host (unit-tested only; no arm hardware here), and finding the Bearer
   challenge when a registry sends several (`Basic` and `Bearer`), and capping every response
   body before it is buffered (blobs at their descriptor size), and checking image names
-  against the distribution grammar (registry host, repository separators, length) done; the opt-in live Docker Hub
+  against the distribution grammar (registry host, repository separators, length), and
+  decoding gzip from any `io::Read` instead of an in-memory slice done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)
