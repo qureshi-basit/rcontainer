@@ -123,3 +123,36 @@ rather than opening it.
 **Next step**
 Fetch blobs: add the HTTPS client (first crate) plus a gzip decoder. Then `pull` = manifest
 -> layers -> `unpack` each in order into one rootfs that `rcontainer run` can use.
+
+## 2026-12-18 — M2: decode gzip layers (DEFLATE with std only)
+
+**What changed**
+- New `src/gzip.rs`: `gunzip(reader)` handles the gzip header (FEXTRA/FNAME/FCOMMENT/FHCRC),
+  all three DEFLATE block types (stored, fixed and dynamic Huffman) and concatenated members.
+  It checks each member's CRC-32 and length. About 250 lines without tests, std only.
+- Rejects bad input instead of guessing: bad magic, reserved flags, over-subscribed Huffman
+  tables, invalid symbols, back-references that reach before the start of the data,
+  truncation, and CRC or length mismatches.
+- `testdata/fixture-0.1.0.tar.gz` (826 bytes) comes from `cargo package` on a throwaway
+  crate, so the dynamic-Huffman path is tested against an encoder I didn't write
+  (flate2/miniz). A new `unpack` test runs it through `gunzip` and then `unpack`. 6 new
+  tests, 28 in total.
+
+**Why this step**
+Registry layers are `tar+gzip`, so `unpack` couldn't read a real layer without this. The
+cargo registry cache on this machine is still empty, so `flate2` couldn't be built offline.
+DEFLATE decoding is small and fully specified (RFC 1951), so writing it is reasonable,
+unlike TLS.
+
+**Gotcha worth sharing**
+Testing a decompressor needs compressed input from an encoder you didn't write. If you
+round-trip through your own encoder, both halves can share the same misreading of the spec.
+`cargo package` is such an encoder, and every Rust toolchain has it: it writes a real
+`.tar.gz` (gzip'd by flate2) of any crate you point it at. Also, DEFLATE packs header
+fields LSB-first but Huffman codes MSB-first. The first byte of `gzip("hello")`, `0xcb`,
+gives BFINAL=1, BTYPE=01, and then the bits `10011` that start the code for `h`.
+
+**Next step**
+Parse the image index/manifest JSON (pick `linux/amd64`, list layer digests and media types),
+then the HTTPS client to fetch them. `gunzip` buffers whole layers in memory. A streaming
+reader with a 32 KiB window is the upgrade if big images need it.
