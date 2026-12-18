@@ -13,7 +13,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --locked || cargo build
+        run: cargo build
       - name: Test
         run: cargo test
       - name: Clippy
