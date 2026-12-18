@@ -32,7 +32,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
-  layer tarballs into a temp directory (including file and directory mtimes). They do not
+  layer tarballs into a temp directory (including file, directory and symlink mtimes). They do not
   need root, network access or namespaces, and run in CI on every push.
 
 What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
@@ -74,8 +74,8 @@ image, unpack it, run it isolated with limits and networking.
   - `unpack` — reads an uncompressed layer tar stream (ustar, GNU long names, PAX `path`/
     `linkpath`/`size`) onto a rootfs directory: files, dirs, symlinks, hard links and modes,
     with whiteouts and opaque dirs applied only to lower layers. Refuses to write through a
-    symlink. File and directory mtimes are restored (header or PAX `mtime`). Not yet:
-    ownership, symlink mtimes, xattrs, device nodes.
+    symlink. File, directory and symlink mtimes are restored (header or PAX `mtime`; symlinks
+    via `utimensat(AT_SYMLINK_NOFOLLOW)`). Not yet: ownership, xattrs, device nodes.
   - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
     `unpack`. Buffers the whole layer in memory for now.
@@ -100,8 +100,8 @@ image, unpack it, run it isolated with limits and networking.
     manifest (config + ordered layer descriptors), validating every digest.
 - One crate family, for TLS only: `rustls` (aws-lc-rs provider) and `webpki-roots`;
   `rcgen` is a dev-dependency that mints throwaway test certificates. Everything else is
-  std, and the few syscalls are declared in an `extern "C"` block against the libc std
-  already links.
+  std, and the few syscalls are declared in small `extern "C"` blocks (`main.rs`, and
+  `utimensat` in `unpack`) against the libc std already links.
 
 ## Milestones
 
@@ -111,7 +111,7 @@ image, unpack it, run it isolated with limits and networking.
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
-  `diff_id` checks, and restoring file/dir mtimes done; a check against a live registry
+  `diff_id` checks, and restoring file/dir/symlink mtimes done; a check against a live registry
   next)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)

@@ -23,10 +23,10 @@ const MAX_META: u64 = 1 << 20;
 /// Unpacks an uncompressed layer tar stream onto `rootfs`, applying whiteouts and opaque
 /// directories to what lower layers left there.
 ///
-/// File and directory mtimes are restored (from the header or a PAX `mtime` record); symlink
-/// mtimes are not, since std has no `lutimes`. Ownership and xattrs are not restored, and
-/// device nodes and FIFOs are skipped: all of those need root. An entry that would be written through a symlink is rejected
-/// rather than resolved, so a hostile layer can't plant `x -> /` and then write `x/etc/...`.
+/// File, directory and symlink mtimes are restored (from the header or a PAX `mtime` record).
+/// Ownership and xattrs are not restored, and device nodes and FIFOs are skipped: all of those
+/// need root. An entry that would be written through a symlink is rejected rather than
+/// resolved, so a hostile layer can't plant `x -> /` and then write `x/etc/...`.
 pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
     let mut pending = Pending::default();
     // Paths (and their ancestors) this layer created. Whiteouts and opaque markers only hide
@@ -231,7 +231,11 @@ fn extract(
             dirs.push((dest, item.mode, item.mtime));
             Ok(0)
         }
-        b'2' => symlink(item.link, &dest).map(|()| 0),
+        b'2' => {
+            symlink(item.link, &dest)?;
+            set_symlink_mtime(&dest, item.mtime)?;
+            Ok(0)
+        }
         b'1' => match Entry::classify(item.link).map_err(invalid)? {
             Entry::Extract(target) if !target.as_os_str().is_empty() => {
                 fs::hard_link(safe_dest(rootfs, &target)?, &dest).map(|()| 0)
@@ -248,6 +252,54 @@ fn extract(
             Ok(item.size)
         }
     }
+}
+
+/// Sets the mtime of the symlink itself, leaving its atime alone. std's `set_modified` needs
+/// an open file, and opening a symlink follows it, so this calls `utimensat` directly.
+fn set_symlink_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+    use std::ffi::{c_char, c_int, c_long, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    /// `struct timespec`: `time_t` and the nanoseconds are both `long` on Linux glibc.
+    #[repr(C)]
+    struct Timespec {
+        sec: c_long,
+        nsec: c_long,
+    }
+    extern "C" {
+        fn utimensat(
+            dirfd: c_int,
+            path: *const c_char,
+            times: *const Timespec,
+            flags: c_int,
+        ) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+    const UTIME_OMIT: c_long = (1 << 30) - 2;
+
+    let since = mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let sec = c_long::try_from(since.as_secs()).map_err(|_| invalid("tar mtime out of range"))?;
+    let times = [
+        Timespec {
+            sec: 0,
+            nsec: UTIME_OMIT,
+        }, // atime
+        Timespec {
+            sec,
+            nsec: since.subsec_nanos() as c_long,
+        }, // mtime, always < 1e9
+    ];
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid("NUL in path"))?;
+    // SAFETY: `path` is NUL-terminated and `times` holds the two timespecs utimensat reads;
+    // both outlive the call, and AT_SYMLINK_NOFOLLOW keeps it from touching the target.
+    let ret = unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `rootfs/rel`, after checking that no existing ancestor of it inside the rootfs is a symlink.
@@ -601,13 +653,21 @@ pub(crate) mod tests {
             .entry_at("srv/app.py", b'0', b"print(1)\n", "", 0o644, 2_000)
             .entry("pax", b'x', b"16 mtime=3000.5\n", "", 0o644)
             .entry_at("srv/data", b'0', b"x", "", 0o644, 4_000)
+            .entry_at("srv/link", b'2', b"", "app.py", 0o777, 5_000)
+            .entry_at("srv/dangling", b'2', b"", "missing", 0o777, 6_000)
             .bytes();
         unpack(layer.as_slice(), root).unwrap();
 
-        let mtime = |p: &str| fs::metadata(root.join(p)).unwrap().mtime();
+        let mtime = |p: &str| fs::symlink_metadata(root.join(p)).unwrap().mtime();
         assert_eq!(mtime("srv"), 1_000);
-        assert_eq!(mtime("srv/app.py"), 2_000);
+        assert_eq!(
+            mtime("srv/app.py"),
+            2_000,
+            "the symlink's time isn't followed"
+        );
         assert_eq!(mtime("srv/data"), 3_000, "PAX mtime overrides the header");
+        assert_eq!(mtime("srv/link"), 5_000);
+        assert_eq!(mtime("srv/dangling"), 6_000);
         assert_eq!(
             fs::metadata(root.join("srv")).unwrap().mode() & 0o7777,
             0o555

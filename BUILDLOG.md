@@ -442,3 +442,34 @@ A live registry pull, same as before.
 **Next step**
 Run `rcontainer pull alpine:3.21` against a live registry (somewhere the binary is allowed
 to reach the network) and close M2 if it works.
+
+## 2026-12-18 — M2: restore symlink mtimes when unpacking layers
+
+**What changed**
+- `unpack` now sets each symlink's own mtime with `utimensat(AT_FDCWD, path, times,
+  AT_SYMLINK_NOFOLLOW)`, with atime left as `UTIME_OMIT`, the same as files.
+- That is the library's first `unsafe`: one `extern "C"` declaration and one call, in
+  `set_symlink_mtime`, with a `SAFETY` comment. No new crate.
+- The mtime test now adds a symlink and a dangling symlink. Both get their tar times, and
+  the file the symlink points to keeps its own (61 tests in total).
+
+**Why this step**
+The live-registry check is still the last open M2 item, but this sandbox again wouldn't run
+the built binary, so I closed the last mtime gap the README listed instead.
+
+**Gotcha worth sharing**
+You can't set a symlink's time with std alone. `File::set_modified` needs an open file, and
+`File::open` on a symlink follows it, so you end up stamping the target, or getting `ENOENT`
+when the link is dangling (common in images, e.g. links to `/proc/self/...`). The kernel has
+had a call for this since 2.6.22: `utimensat` with `AT_SYMLINK_NOFOLLOW`. To leave atime
+alone, pass `UTIME_OMIT` as its nanoseconds rather than a made-up time. The test uses a
+dangling link on purpose: if the code ever follows links again, it fails loudly with
+`ENOENT` instead of silently stamping the wrong file.
+
+**Not tested**
+A live registry pull, same as before. `Timespec` uses `long` fields, which matches glibc and
+64-bit musl; 32-bit musl (64-bit `time_t`) isn't a target.
+
+**Next step**
+Run `rcontainer pull alpine:3.21` against a live registry (somewhere the binary is allowed
+to reach the network) and close M2 if it works.
