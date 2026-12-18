@@ -15,24 +15,27 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
     unprivileged user namespaces enabled on the host).
 - The container's exit code is passed through.
 - `rcontainer pull <image> <dir>` resolves `image` (`linux/<host arch>` from an index),
-  downloads each layer, checks its digest, gunzips it and unpacks it (whiteouts applied)
-  into `<dir>`, which must be missing or empty. Loopback registries (e.g. a local
+  downloads the image config and each layer, checks every blob's digest, gunzips each layer,
+  checks the result against the config's `rootfs.diff_ids` and unpacks it (whiteouts
+  applied) into `<dir>/rootfs`, then saves the config as `<dir>/image.json`. `<dir>` must
+  be missing or empty. Loopback registries (e.g. a local
   `registry:2` at `localhost:5000/...`) are reached over plain HTTP, all others over HTTPS
   (rustls, certificates checked against Mozilla's roots). The flow is tested against a
   scripted fake registry and TLS against a loopback rustls server; neither has been
-  tested against a live registry yet. The image config (`Cmd`, `Env`) isn't saved yet.
+  tested against a live registry yet. `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 blob digests (FIPS 180-4 vectors and `sha256sum`),
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP and HTTPS
   servers, and refusing untrusted or misnamed certificates), the
   registry pull flow against a scripted fake registry (token, index, redirects, and a
-  two-layer gzip + plain-tar pull with a whiteout), gzip/DEFLATE
+  two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
+  anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
   layer tarballs into a temp directory. They do not
   need root, network access or namespaces, and run in CI on every push.
 
-What it does **not** do yet: no image config, no private-registry logins, no
+What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
 cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
 networking namespace, no `pivot_root` (chroot only, so not a hard security boundary),
 no OCI spec. Linux only.
@@ -45,6 +48,7 @@ Quick try (as root, with an Alpine minirootfs unpacked into `./alpine`):
 Or pull the rootfs (no root needed) from a local registry you pushed an image to:
 
     ./target/debug/rcontainer pull localhost:5000/alpine:3.21 ./alpine
+    sudo ./target/debug/rcontainer run ./alpine/rootfs /bin/sh
 
 ## Scope
 
@@ -85,7 +89,8 @@ image, unpack it, run it isolated with limits and networking.
   - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (anonymous
     Bearer token on the first 401), picks `linux/<host arch>` from an index and returns the
     config and layer descriptors; `blob` downloads one and checks its size and digest; `pull`
-    applies every layer to a rootfs (gzip or plain tar by media type, zstd refused). Follows
+    fetches the config, then applies every layer to a rootfs (gzip or plain tar by media type,
+    zstd refused) once its uncompressed bytes match the config's `diff_id`. Follows
     redirects (at most 5, never https -> http) and sends the token only to the registry host,
     not to the CDN a blob redirects to. Loopback registries use `http://`, everything else
     `https://`.
@@ -104,8 +109,8 @@ image, unpack it, run it isolated with limits and networking.
   image-reference parsing, Bearer-challenge/token-URL parsing, layer whiteout
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
-  (token, index, verified blobs) and the `pull` command done; saving the image config and
-  a check against a live registry next)
+  (token, index, verified blobs), the `pull` command, and saving the image config with
+  `diff_id` checks done; a check against a live registry next)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)
