@@ -1,0 +1,551 @@
+//! Unpacking one layer tarball onto a rootfs directory (M2).
+//!
+//! The tar stream is read directly (ustar headers plus the GNU long-name and PAX extensions
+//! real layers use), every path goes through [`Entry::classify`], and whiteouts and opaque
+//! directories are applied against what lower layers left in the rootfs.
+//!
+//! The stream must already be decompressed: OCI's `...layer.v1.tar` media type as is, and
+//! `...tar+gzip` once a decoder is wrapped around the reader.
+
+use crate::layer::Entry;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::mem;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const BLOCK: u64 = 512;
+/// Upper bound for PAX and GNU long-name payloads, which are read into memory.
+const MAX_META: u64 = 1 << 20;
+
+/// Unpacks an uncompressed layer tar stream onto `rootfs`, applying whiteouts and opaque
+/// directories to what lower layers left there.
+///
+/// Ownership, timestamps and xattrs are not restored, and device nodes and FIFOs are skipped:
+/// all of those need root. An entry that would be written through a symlink is rejected
+/// rather than resolved, so a hostile layer can't plant `x -> /` and then write `x/etc/...`.
+pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
+    let mut pending = Pending::default();
+    // Paths (and their ancestors) this layer created. Whiteouts and opaque markers only hide
+    // lower layers, never the layer's own entries, whatever order the tar lists them in.
+    let mut written = HashSet::new();
+    // Directory modes are applied last, so a read-only directory can still be filled.
+    let mut dir_modes = Vec::new();
+
+    loop {
+        let mut block = [0u8; BLOCK as usize];
+        layer.read_exact(&mut block)?;
+        if block.iter().all(|&b| b == 0) {
+            break; // End-of-archive marker.
+        }
+        let header = Header::parse(&block)?;
+        match header.kind {
+            b'x' => pending.parse_pax(&read_meta(&mut layer, header.size)?)?,
+            b'L' => pending.path = Some(text(&read_meta(&mut layer, header.size)?)?),
+            b'K' => pending.link = Some(text(&read_meta(&mut layer, header.size)?)?),
+            // shortcut: global PAX headers are ignored; parse them if a registry ever needs it.
+            b'g' => skip(&mut layer, header.size + padding(header.size))?,
+            _ => {
+                let pending = mem::take(&mut pending);
+                let size = pending.size.unwrap_or(header.size);
+                let path = pending.path.unwrap_or(header.path);
+                let link = pending.link.unwrap_or(header.link);
+
+                let consumed = match Entry::classify(&path).map_err(invalid)? {
+                    Entry::Ignore => 0,
+                    Entry::Whiteout(rel) => {
+                        if !written.contains(&rel) {
+                            remove_all(&safe_dest(rootfs, &rel)?)?;
+                        }
+                        0
+                    }
+                    Entry::Opaque(rel) => {
+                        no_symlinks(rootfs, &rel)?;
+                        clear_lower(&rootfs.join(&rel), &rel, &written)?;
+                        0
+                    }
+                    Entry::Extract(rel) => {
+                        let item = Item {
+                            kind: header.kind,
+                            mode: header.mode,
+                            size,
+                            link: &link,
+                        };
+                        let consumed = extract(&mut layer, rootfs, &rel, item, &mut dir_modes)?;
+                        written.extend(rel.ancestors().map(Path::to_path_buf));
+                        consumed
+                    }
+                };
+                skip(&mut layer, size - consumed + padding(size))?;
+            }
+        }
+    }
+
+    for (dir, mode) in dir_modes {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// The fields of a 512-byte tar header that unpacking uses.
+struct Header {
+    path: String,
+    link: String,
+    mode: u32,
+    size: u64,
+    kind: u8,
+}
+
+impl Header {
+    fn parse(b: &[u8; BLOCK as usize]) -> io::Result<Self> {
+        // The checksum is the byte sum of the header with its own field read as spaces.
+        let sum: u64 = b
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                if (148..156).contains(&i) {
+                    32
+                } else {
+                    u64::from(x)
+                }
+            })
+            .sum();
+        if number(&b[148..156])? != sum {
+            return Err(invalid("tar header checksum mismatch"));
+        }
+        let mut path = text(&b[..100])?;
+        // POSIX ustar splits long names into prefix + name. GNU tar's magic ("ustar  ") uses
+        // those bytes for other things.
+        if &b[257..263] == b"ustar\0" {
+            let prefix = text(&b[345..500])?;
+            if !prefix.is_empty() {
+                path = format!("{prefix}/{path}");
+            }
+        }
+        Ok(Header {
+            path,
+            link: text(&b[157..257])?,
+            mode: (number(&b[100..108])? & 0o7777) as u32,
+            size: number(&b[124..136])?,
+            kind: b[156],
+        })
+    }
+}
+
+/// Values from PAX (`x`) or GNU (`L`, `K`) headers that override the next entry's header.
+#[derive(Default)]
+struct Pending {
+    path: Option<String>,
+    link: Option<String>,
+    size: Option<u64>,
+}
+
+impl Pending {
+    /// Parses PAX records, each `"<len> <key>=<value>\n"` where `<len>` counts the whole record.
+    fn parse_pax(&mut self, mut data: &[u8]) -> io::Result<()> {
+        let bad = || invalid("malformed PAX header");
+        while !data.is_empty() {
+            let space = data.iter().position(|&b| b == b' ').ok_or_else(bad)?;
+            let len = std::str::from_utf8(&data[..space])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&len| len > space && len <= data.len())
+                .ok_or_else(bad)?;
+            let record = data[space + 1..len].strip_suffix(b"\n").ok_or_else(bad)?;
+            let eq = record.iter().position(|&b| b == b'=').ok_or_else(bad)?;
+            let value = || String::from_utf8(record[eq + 1..].to_vec()).map_err(|_| bad());
+            match &record[..eq] {
+                b"path" => self.path = Some(value()?),
+                b"linkpath" => self.link = Some(value()?),
+                b"size" => self.size = Some(value()?.parse().map_err(|_| bad())?),
+                _ => {}
+            }
+            data = &data[len..];
+        }
+        Ok(())
+    }
+}
+
+/// What `extract` needs from a header, after PAX overrides.
+struct Item<'a> {
+    kind: u8,
+    mode: u32,
+    size: u64,
+    link: &'a str,
+}
+
+/// Creates one entry at `rootfs/rel`, replacing whatever a lower layer left there (but
+/// merging into an existing directory). Returns how many data bytes it read.
+fn extract(
+    layer: &mut impl Read,
+    rootfs: &Path,
+    rel: &Path,
+    item: Item,
+    dir_modes: &mut Vec<(PathBuf, u32)>,
+) -> io::Result<u64> {
+    let is_dir = item.kind == b'5';
+    if rel.as_os_str().is_empty() {
+        // The layer's `./` entry: the rootfs itself, which we don't touch.
+        return if is_dir {
+            Ok(0)
+        } else {
+            Err(invalid("non-directory entry for the rootfs itself"))
+        };
+    }
+    // shortcut: device nodes ('3', '4') and FIFOs ('6') are skipped since mknod needs root;
+    // create them once unpacking runs as root.
+    if !matches!(item.kind, b'0' | b'\0' | b'7' | b'1' | b'2' | b'5') {
+        return Ok(0);
+    }
+
+    let dest = safe_dest(rootfs, rel)?;
+    if let Some(parent) = dest.parent() {
+        // Tar entries may omit parent directories. No ancestor is a symlink (`safe_dest`).
+        fs::create_dir_all(parent)?;
+    }
+    let existing_dir = fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
+    if !(is_dir && existing_dir) {
+        // Remove first: `File::create` on a planted symlink would write through it.
+        remove_all(&dest)?;
+    }
+
+    match item.kind {
+        b'5' => {
+            if !existing_dir {
+                fs::create_dir(&dest)?;
+            }
+            dir_modes.push((dest, item.mode));
+            Ok(0)
+        }
+        b'2' => symlink(item.link, &dest).map(|()| 0),
+        b'1' => match Entry::classify(item.link).map_err(invalid)? {
+            Entry::Extract(target) if !target.as_os_str().is_empty() => {
+                fs::hard_link(safe_dest(rootfs, &target)?, &dest).map(|()| 0)
+            }
+            _ => Err(invalid(format!("bad hard link target {:?}", item.link))),
+        },
+        _ => {
+            let mut file = File::create(&dest)?;
+            if io::copy(&mut layer.take(item.size), &mut file)? != item.size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            file.set_permissions(fs::Permissions::from_mode(item.mode))?;
+            Ok(item.size)
+        }
+    }
+}
+
+/// `rootfs/rel`, after checking that no existing ancestor of it inside the rootfs is a symlink.
+fn safe_dest(rootfs: &Path, rel: &Path) -> io::Result<PathBuf> {
+    no_symlinks(rootfs, rel.parent().unwrap_or(Path::new("")))?;
+    Ok(rootfs.join(rel))
+}
+
+/// Errors if `rootfs/rel` or any of its ancestors below the rootfs is an existing symlink.
+fn no_symlinks(rootfs: &Path, rel: &Path) -> io::Result<()> {
+    let mut path = rootfs.to_path_buf();
+    for component in rel.components() {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(invalid(format!(
+                    "refusing to write through symlink {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Removes a file, symlink or whole directory tree; a missing path is fine.
+fn remove_all(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opaque directory: removes everything under `dir` that this layer didn't write.
+fn clear_lower(dir: &Path, rel: &Path, written: &HashSet<PathBuf>) -> io::Result<()> {
+    let children = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        children => children?,
+    };
+    for child in children {
+        let child = child?;
+        let child_rel = rel.join(child.file_name());
+        if !written.contains(&child_rel) {
+            remove_all(&child.path())?;
+        } else if child.file_type()?.is_dir() {
+            // Kept because this layer wrote into it, but lower content inside still goes.
+            clear_lower(&child.path(), &child_rel, written)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads a metadata payload (PAX records or a GNU long name) and its padding.
+fn read_meta(layer: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
+    if size > MAX_META {
+        return Err(invalid("tar metadata entry too large"));
+    }
+    let mut data = vec![0; size as usize];
+    layer.read_exact(&mut data)?;
+    skip(layer, padding(size))?;
+    Ok(data)
+}
+
+fn skip(layer: &mut impl Read, n: u64) -> io::Result<()> {
+    if io::copy(&mut layer.take(n), &mut io::sink())? != n {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+/// Tar pads every entry's data to a whole number of 512-byte blocks.
+fn padding(size: u64) -> u64 {
+    (BLOCK - size % BLOCK) % BLOCK
+}
+
+/// A NUL-terminated header string. Non-UTF-8 names are rejected: `Entry::classify` takes &str.
+fn text(field: &[u8]) -> io::Result<String> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8(field[..end].to_vec()).map_err(|_| invalid("non-UTF-8 name in layer"))
+}
+
+/// A numeric header field: octal text, or GNU base-256 (high bit set) for large values.
+fn number(field: &[u8]) -> io::Result<u64> {
+    let bad = || invalid("bad number in tar header");
+    if field[0] & 0x80 != 0 {
+        return field[1..]
+            .iter()
+            .try_fold(u64::from(field[0] & 0x7f), |n, &b| {
+                n.checked_mul(256)
+                    .and_then(|n| n.checked_add(u64::from(b)))
+                    .ok_or_else(bad)
+            });
+    }
+    let digits = std::str::from_utf8(field).map_err(|_| bad())?;
+    let digits = digits.trim_matches(|c| c == '\0' || c == ' ');
+    if digits.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(digits, 8).map_err(|_| bad())
+}
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// A tar archive built in memory, in the ustar format `tar` and Docker write.
+    #[derive(Default)]
+    struct Tar(Vec<u8>);
+
+    impl Tar {
+        fn entry(mut self, path: &str, kind: u8, data: &[u8], link: &str, mode: u32) -> Self {
+            let mut h = [0u8; BLOCK as usize];
+            h[..path.len()].copy_from_slice(path.as_bytes());
+            h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+            h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            h[156] = kind;
+            h[157..157 + link.len()].copy_from_slice(link.as_bytes());
+            h[257..265].copy_from_slice(b"ustar\x0000");
+            let sum: u32 = h.iter().map(|&b| u32::from(b)).sum::<u32>() + 8 * 32;
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            self.0.extend_from_slice(&h);
+            self.0.extend_from_slice(data);
+            self.0
+                .resize(self.0.len() + padding(data.len() as u64) as usize, 0);
+            self
+        }
+        fn dir(self, path: &str) -> Self {
+            self.entry(path, b'5', b"", "", 0o755)
+        }
+        fn file(self, path: &str, data: &str) -> Self {
+            self.entry(path, b'0', data.as_bytes(), "", 0o644)
+        }
+        fn bytes(mut self) -> Vec<u8> {
+            self.0.resize(self.0.len() + 2 * BLOCK as usize, 0);
+            self.0
+        }
+    }
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("rcontainer-unpack-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read(path: PathBuf) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn unpacks_files_dirs_links_and_long_names() {
+        let tmp = TempDir::new("basic");
+        let root = &tmp.0;
+        let long = format!("opt/{}/data.txt", "d".repeat(120));
+        // "143 path=<133 bytes>\n": the length prefix counts the whole record, itself included.
+        let pax = format!("{} path={long}\n", long.len() + 10);
+        assert_eq!(pax.len(), long.len() + 10);
+        let layer = Tar::default()
+            .dir("./")
+            .dir("etc/")
+            .file("etc/hostname", "box\n")
+            .entry("bin/tool", b'0', b"#!/bin/sh\n", "", 0o750) // parent dir not listed
+            .entry("etc/alias", b'2', b"", "hostname", 0o777)
+            .entry("etc/hard", b'1', b"", "./etc/hostname", 0o644)
+            .entry("ignored", b'x', pax.as_bytes(), "", 0o644)
+            .file("short-name-replaced-by-pax", "long\n")
+            .bytes();
+        unpack(layer.as_slice(), root).unwrap();
+
+        assert_eq!(read(root.join("etc/hostname")), "box\n");
+        let tool = fs::metadata(root.join("bin/tool")).unwrap();
+        assert_eq!(tool.mode() & 0o7777, 0o750);
+        assert_eq!(
+            fs::read_link(root.join("etc/alias")).unwrap(),
+            Path::new("hostname")
+        );
+        assert_eq!(read(root.join("etc/alias")), "box\n");
+        let hard = fs::metadata(root.join("etc/hard")).unwrap();
+        assert_eq!(
+            hard.ino(),
+            fs::metadata(root.join("etc/hostname")).unwrap().ino()
+        );
+        assert_eq!(read(root.join(&long)), "long\n");
+        assert!(!root.join("short-name-replaced-by-pax").exists());
+    }
+
+    #[test]
+    fn whiteouts_and_opaque_dirs_hide_only_lower_layers() {
+        let tmp = TempDir::new("whiteout");
+        let root = &tmp.0;
+        let lower = Tar::default()
+            .file("etc/motd", "hi\n")
+            .file("etc/keep", "k\n")
+            .file("cache/old", "o\n")
+            .file("cache/sub/old", "o\n")
+            .bytes();
+        unpack(lower.as_slice(), root).unwrap();
+
+        let upper = Tar::default()
+            .file("etc/.wh.motd", "")
+            // Written before the opaque marker: must survive it.
+            .file("cache/sub/new", "n\n")
+            .file("cache/.wh..wh..opq", "")
+            .file("cache/new", "n\n")
+            .file(".wh.absent", "") // whiteout of something no lower layer had
+            .file(".wh..wh.plnk", "")
+            .bytes();
+        unpack(upper.as_slice(), root).unwrap();
+
+        assert!(!root.join("etc/motd").exists());
+        assert_eq!(read(root.join("etc/keep")), "k\n");
+        assert!(!root.join("cache/old").exists());
+        assert!(!root.join("cache/sub/old").exists());
+        assert_eq!(read(root.join("cache/sub/new")), "n\n");
+        assert_eq!(read(root.join("cache/new")), "n\n");
+        assert!(!root.join(".wh..wh.plnk").exists());
+    }
+
+    #[test]
+    fn a_later_layer_replaces_files_dirs_and_symlinks() {
+        let tmp = TempDir::new("replace");
+        let root = &tmp.0;
+        let lower = Tar::default()
+            .file("a", "file\n")
+            .file("b/inner", "x\n")
+            .entry("c", b'2', b"", "a", 0o777)
+            .bytes();
+        unpack(lower.as_slice(), root).unwrap();
+        let upper = Tar::default()
+            .dir("a")
+            .file("b", "now a file\n")
+            .file("c", "plain\n")
+            .bytes();
+        unpack(upper.as_slice(), root).unwrap();
+
+        assert!(root.join("a").is_dir());
+        assert_eq!(read(root.join("b")), "now a file\n");
+        assert!(!fs::symlink_metadata(root.join("c")).unwrap().is_symlink());
+        assert_eq!(read(root.join("c")), "plain\n");
+    }
+
+    #[test]
+    fn refuses_to_write_through_symlinks() {
+        let tmp = TempDir::new("escape");
+        let (root, outside) = (tmp.0.join("root"), tmp.0.join("outside"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim"), "safe\n").unwrap();
+        let link = outside.to_str().unwrap();
+
+        for layer in [
+            Tar::default()
+                .entry("evil", b'2', b"", link, 0o777)
+                .file("evil/pwned", "x\n"),
+            Tar::default()
+                .entry("evil", b'2', b"", link, 0o777)
+                .file("evil/.wh.victim", ""),
+            Tar::default()
+                .entry("evil", b'2', b"", link, 0o777)
+                .file("evil/.wh..wh..opq", ""),
+            Tar::default().file("../pwned", "x\n"),
+            Tar::default().entry("h", b'1', b"", "../outside/victim", 0o644),
+        ] {
+            let _ = fs::remove_file(root.join("evil"));
+            assert!(unpack(layer.bytes().as_slice(), &root).is_err());
+        }
+        assert_eq!(read(outside.join("victim")), "safe\n");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_corrupt_and_truncated_archives() {
+        let tmp = TempDir::new("corrupt");
+        let mut bad_sum = Tar::default().file("f", "data\n").bytes();
+        bad_sum[0] = b'g'; // the name changes but the checksum doesn't
+        assert!(unpack(bad_sum.as_slice(), &tmp.0).is_err());
+
+        let whole = Tar::default().file("f", "data\n").bytes();
+        assert!(unpack(&whole[..BLOCK as usize + 2], &tmp.0).is_err());
+        assert!(unpack(&whole[..BLOCK as usize * 2], &tmp.0).is_err()); // no end marker
+    }
+
+    #[test]
+    fn numbers_and_padding() {
+        assert_eq!(number(b"0000644\0").unwrap(), 0o644);
+        assert_eq!(number(b"   12 \0\0").unwrap(), 0o12);
+        assert_eq!(number(b"\0\0\0\0").unwrap(), 0);
+        // GNU base-256: high bit set, big-endian bytes.
+        assert_eq!(number(&[0x80, 0, 0, 0, 0, 0, 0x01, 0x00]).unwrap(), 256);
+        assert!(number(b"0009\0").is_err());
+        assert_eq!([0, 1, 511, 512, 513].map(padding), [0, 511, 1, 0, 511]);
+    }
+}
