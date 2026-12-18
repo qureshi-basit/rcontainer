@@ -923,3 +923,35 @@ means), reverse the iterator before `max_by_key`, or the last v6 entry beats the
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2).
+
+## 2026-12-18 — M2: find the Bearer challenge among several
+
+**What changed**
+- `BearerChallenge::parse` now walks a list of challenges (`Basic realm="a, b", Bearer
+  realm=...`) and returns the `Bearer` one, instead of rejecting anything that doesn't start
+  with `Bearer`. Params of a later challenge can't leak into the Bearer one.
+- `Registry::get` joins every `WWW-Authenticate` header on a 401 before parsing, so a
+  registry (or a proxy in front of it) that sends `Basic` and `Bearer` as separate headers
+  works. Before, only the first header was read, and if that was `Basic` the pull failed.
+- New tests: challenge lists in either order, quoted commas, a scheme with no params, a list
+  with no Bearer, and a fake registry that sends two headers. fmt, clippy `-D warnings` and
+  76 unit tests pass.
+
+**Why this step**
+M2's exit check (a green CI run on `main`) still can't be read from this session. Of the
+remaining `shortcut:` notes, this was the one most likely to stop a real pull: self-hosted
+registries behind nginx or an enterprise proxy commonly add a `Basic` challenge, and the old
+parser failed on the first header it saw. sha512 blobs and global PAX headers don't occur in
+the registries we target.
+
+**Gotcha worth sharing**
+In `WWW-Authenticate`, the comma separates two different things: auth-params inside one
+challenge, and whole challenges. `Basic realm="x", Bearer realm="y"` and `Bearer realm="y",
+service="z"` look alike to a comma split. What tells them apart is that every auth-param is
+`name=value`, so a token *not* followed by `=` starts a new challenge. And per RFC 7230
+§3.2.2, two `WWW-Authenticate` headers mean the same as one comma-joined header, so the client
+can join them and run a single parser.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2).

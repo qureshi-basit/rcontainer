@@ -164,10 +164,18 @@ impl<T: Transport> Registry<T> {
         let url = format!("{}{path}", self.base);
         let mut resp = self.send(&url, accept)?;
         if resp.status == 401 {
-            let challenge = resp
-                .header("WWW-Authenticate")
-                .ok_or_else(|| invalid(format!("GET {url}: 401 without WWW-Authenticate")))?;
-            let challenge = BearerChallenge::parse(challenge).map_err(invalid)?;
+            // Repeated headers mean the same as one comma-joined list (RFC 7230 §3.2.2), and a
+            // registry may send `Basic` and `Bearer` challenges separately.
+            let challenges: Vec<&str> = resp
+                .headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("WWW-Authenticate"))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if challenges.is_empty() {
+                return Err(invalid(format!("GET {url}: 401 without WWW-Authenticate")));
+            }
+            let challenge = BearerChallenge::parse(&challenges.join(", ")).map_err(invalid)?;
             // Drop the stale token first: `send` would otherwise attach it to the token request.
             self.token = None;
             self.token = Some(self.fetch_token(&challenge)?);
@@ -677,5 +685,31 @@ mod tests {
         });
         assert!(reg.resolve().unwrap_err().to_string().contains("redirects"));
         assert_eq!(log.borrow().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn finds_bearer_among_separate_challenge_headers() {
+        // A registry fronted by a proxy may send `Basic` and `Bearer` as separate headers.
+        let mut reg = fake("registry.example/app", &Log::default(), |url, auth| {
+            if url.starts_with("https://registry.example:443/token?") {
+                return resp(200, &[], br#"{"token": "t"}"#);
+            }
+            if auth == Some("Bearer t") {
+                return resp(200, &[], b"ok");
+            }
+            let basic = ("WWW-Authenticate", r#"Basic realm="proxy""#);
+            let bearer = (
+                "www-authenticate",
+                r#"Bearer realm="https://registry.example/token""#,
+            );
+            resp(401, &[basic, bearer], b"")
+        });
+        assert_eq!(reg.get("/v2/app/tags/list", "*/*").unwrap().body, b"ok");
+
+        let mut reg = fake("registry.example/app", &Log::default(), |_, _| {
+            resp(401, &[], b"")
+        });
+        let err = reg.get("/v2/", "*/*").unwrap_err().to_string();
+        assert!(err.contains("without WWW-Authenticate"), "{err}");
     }
 }
