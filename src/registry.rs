@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use crate::auth::BearerChallenge;
+use crate::auth::{BearerChallenge, Challenge};
 use crate::digest::{self, Digest};
 use crate::gzip;
 use crate::http::{self, Response, Url};
@@ -36,14 +36,17 @@ const MAX_REDIRECTS: usize = 5;
 /// limit is instead its descriptor's `size`.
 const MAX_DOCUMENT: u64 = 4 << 20;
 
-/// A pull session for one image reference. Holds the bearer token once it has one.
+/// A pull session for one image reference. Holds the `Authorization` value once a 401 has
+/// said which scheme the registry wants.
 pub struct Registry<T> {
     reference: Reference,
     /// `scheme://host[:port]` of the v2 API.
     base: String,
     transport: T,
-    token: Option<String>,
-    /// Base64 `user:password` for the token endpoint (see [`crate::auth::docker_config_auth`]).
+    /// `Bearer <token>` or `Basic <credentials>`, sent with every API request once set.
+    authorization: Option<String>,
+    /// Base64 `user:password` for the token endpoint, or for the registry itself when it asks
+    /// for `Basic` (see [`crate::auth::docker_config_auth`]).
     credentials: Option<String>,
 }
 
@@ -65,13 +68,13 @@ impl<T: Transport> Registry<T> {
             base: format!("{scheme}://{host}"),
             reference,
             transport,
-            token: None,
+            authorization: None,
             credentials: None,
         }
     }
 
-    /// Logs in to the token endpoint with these credentials (base64 `user:password`) instead
-    /// of asking for an anonymous token, so private repositories can be pulled.
+    /// Logs in with these credentials (base64 `user:password`) so private repositories can be
+    /// pulled: at the token endpoint, or at the registry itself if it only speaks `Basic`.
     pub fn with_credentials(mut self, basic: Option<String>) -> Self {
         self.credentials = basic;
         self
@@ -184,12 +187,13 @@ impl<T: Transport> Registry<T> {
         Ok(body)
     }
 
-    /// `GET`s an API path, streaming a 200 body into `sink`. On a 401, fetches a pull token
-    /// and retries once (a 401 writes nothing to `sink`).
+    /// `GET`s an API path, streaming a 200 body into `sink`. On a 401, logs in the way the
+    /// challenge asks (a pull token for `Bearer`, the saved credentials for `Basic`) and
+    /// retries once (a 401 writes nothing to `sink`).
     ///
     /// A 401 while holding a token means it expired (Docker Hub's last 300 s, shorter than a
     /// big pull), so it is replaced. One retry per request: a registry that keeps refusing
-    /// fails here instead of looping.
+    /// (a wrong password, say) fails here instead of looping.
     fn get(
         &mut self,
         path: &str,
@@ -198,7 +202,8 @@ impl<T: Transport> Registry<T> {
         sink: &mut dyn Write,
     ) -> io::Result<()> {
         let url = format!("{}{path}", self.base);
-        let mut resp = self.send(&url, accept, self.bearer().as_deref(), max_body, sink)?;
+        let auth = self.authorization.clone();
+        let mut resp = self.send(&url, accept, auth.as_deref(), max_body, sink)?;
         if resp.status == 401 {
             // Repeated headers mean the same as one comma-joined list (RFC 7230 §3.2.2), and a
             // registry may send `Basic` and `Bearer` challenges separately.
@@ -211,9 +216,16 @@ impl<T: Transport> Registry<T> {
             if challenges.is_empty() {
                 return Err(invalid(format!("GET {url}: 401 without WWW-Authenticate")));
             }
-            let challenge = BearerChallenge::parse(&challenges.join(", ")).map_err(invalid)?;
-            self.token = Some(self.fetch_token(&challenge)?);
-            resp = self.send(&url, accept, self.bearer().as_deref(), max_body, sink)?;
+            let auth = match Challenge::parse(&challenges.join(", ")).map_err(invalid)? {
+                Challenge::Bearer(c) => format!("Bearer {}", self.fetch_token(&c)?),
+                Challenge::Basic => self.basic(&url)?.ok_or_else(|| {
+                    io::Error::other(format!(
+                        "GET {url}: registry wants a login (HTTP Basic); run `docker login`"
+                    ))
+                })?,
+            };
+            resp = self.send(&url, accept, Some(&auth), max_body, sink)?;
+            self.authorization = Some(auth);
         }
         // Another 2xx (say 206) may already have streamed into `sink`; the caller discards it.
         if resp.status != 200 {
@@ -222,27 +234,27 @@ impl<T: Transport> Registry<T> {
         Ok(())
     }
 
-    fn bearer(&self) -> Option<String> {
-        self.token.as_ref().map(|t| format!("Bearer {t}"))
+    /// `Basic <credentials>` for a request to `url`, or `None` without credentials. Refused
+    /// when `url` is plain http to a non-loopback host: the password must not cross the
+    /// network in clear, wherever the registry points us.
+    fn basic(&self, url: &str) -> io::Result<Option<String>> {
+        let Some(c) = &self.credentials else {
+            return Ok(None);
+        };
+        let parsed = Url::parse(url).map_err(invalid)?;
+        if !parsed.https && !is_loopback(&parsed) {
+            return Err(invalid(format!(
+                "refusing to send credentials over plain http to {url}"
+            )));
+        }
+        Ok(Some(format!("Basic {c}")))
     }
 
     /// Gets a pull token from the challenge's realm: anonymous, or logged in with
     /// `credentials`. A stale token is never sent here.
     fn fetch_token(&mut self, challenge: &BearerChallenge) -> io::Result<String> {
         let url = challenge.token_url(&self.reference);
-        let basic = match &self.credentials {
-            None => None,
-            Some(c) => {
-                // The registry picks the realm; a password must not cross the network in clear.
-                let realm = Url::parse(&url).map_err(invalid)?;
-                if !realm.https && !is_loopback(&realm) {
-                    return Err(invalid(format!(
-                        "refusing to send credentials over plain http to {url}"
-                    )));
-                }
-                Some(format!("Basic {c}"))
-            }
-        };
+        let basic = self.basic(&url)?;
         let mut body = Vec::new();
         let resp = self.send(
             &url,
@@ -596,11 +608,11 @@ mod tests {
         });
 
         assert_eq!(reg.document(path, "*/*").unwrap(), b"ok");
-        assert_eq!(reg.token.as_deref(), Some("t1"));
+        assert_eq!(reg.authorization.as_deref(), Some("Bearer t1"));
 
         *valid.borrow_mut() = None; // t1 expires mid-pull
         assert_eq!(reg.document(path, "*/*").unwrap(), b"ok");
-        assert_eq!(reg.token.as_deref(), Some("t2"));
+        assert_eq!(reg.authorization.as_deref(), Some("Bearer t2"));
 
         *refuse.borrow_mut() = true;
         let err = reg.document(path, "*/*").unwrap_err().to_string();
@@ -969,6 +981,47 @@ mod tests {
         })
         .with_credentials(creds);
         assert_eq!(reg.document("/v2/x", "*/*").unwrap(), b"ok");
+    }
+
+    #[test]
+    fn logs_in_to_a_basic_only_registry() {
+        // `registry:2` with htpasswd: no token server, the login goes to the registry itself.
+        let basic_registry = |url: &str, auth: Option<&str>| {
+            assert!(!url.contains("token"), "no token request: {url}");
+            match auth {
+                Some("Basic dTpw") => resp(200, &[], b"ok"),
+                _ => resp(401, &[("WWW-Authenticate", r#"Basic realm="R""#)], b""),
+            }
+        };
+        let log = Log::default();
+        let mut reg = fake("registry.example/app", &log, basic_registry)
+            .with_credentials(Some("dTpw".into()));
+        assert_eq!(reg.document("/v2/a", "*/*").unwrap(), b"ok");
+        // The next request sends the login up front instead of waiting for another 401.
+        assert_eq!(reg.document("/v2/b", "*/*").unwrap(), b"ok");
+        let auths: Vec<_> = log.borrow().iter().map(|(_, a)| a.clone()).collect();
+        let basic = Some("Basic dTpw".to_string());
+        assert_eq!(auths, [None, basic.clone(), basic]);
+
+        // No saved login: say what to do instead of a bare 401.
+        let mut reg = fake("registry.example/app", &Log::default(), basic_registry);
+        let err = reg.document("/v2/a", "*/*").unwrap_err().to_string();
+        assert!(err.contains("docker login"), "{err}");
+
+        // A wrong password is retried once, not forever.
+        let log = Log::default();
+        let mut reg = fake("registry.example/app", &log, basic_registry)
+            .with_credentials(Some("bm86cGU=".into()));
+        let err = reg.document("/v2/a", "*/*").unwrap_err().to_string();
+        assert!(err.ends_with("HTTP 401"), "{err}");
+        assert_eq!(log.borrow().len(), 2);
+
+        // A loopback registry may take the login over plain http.
+        let log = Log::default();
+        let mut reg =
+            fake("localhost:5000/app", &log, basic_registry).with_credentials(Some("dTpw".into()));
+        assert_eq!(reg.document("/v2/a", "*/*").unwrap(), b"ok");
+        assert!(log.borrow()[1].0.starts_with("http://localhost:5000/"));
     }
 
     #[test]

@@ -1225,3 +1225,41 @@ a client should at least refuse when that realm is plain HTTP.
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`). Open M2 follow-ups: registries
 that only send a `Basic` challenge (`registry:2` with htpasswd), and Docker credential helpers.
+
+## 2026-12-18 — M2: log in to registries that only speak HTTP `Basic`
+
+**What changed**
+- `auth::Challenge::parse` replaces `BearerChallenge::parse`. It returns `Challenge::Bearer`
+  when any challenge in the list is Bearer, else `Challenge::Basic`; other schemes alone are an
+  error. Scheme names must now be RFC 7230 tokens, so a broken quoted string can't leave
+  `https://a/t"` behind to be read as a scheme.
+- `Registry` keeps one `authorization` value (`Bearer <token>` or `Basic <creds>`) instead of a
+  bare token. On a `Basic` 401 it sends `docker login`'s saved credentials to the registry
+  itself, and keeps sending them up front on later requests. Without credentials it says to run
+  `docker login` instead of failing with a bare `HTTP 401`.
+- The "no plain HTTP to a non-loopback host" check moved into one `basic()` helper, which both
+  the token-endpoint login and the new direct login use.
+- New tests: Basic-only parsing (alone, mixed case, next to `Digest`), and a fake `registry:2`
+  with htpasswd covering login, reusing it, no login, a wrong password retried once, and
+  loopback over plain HTTP. fmt, clippy `-D warnings` and 91 unit tests pass. No real htpasswd
+  registry was pulled from.
+
+**Why this step**
+M2 still closes only when a human sees CI green on `main`. The last entry left two `pull`
+follow-ups. This is the one that blocks the most common self-hosted setup: the `registry:2`
+image with `REGISTRY_AUTH=htpasswd` has no token server and only sends
+`WWW-Authenticate: Basic`, so every pull from it died at the challenge parser.
+
+**Gotcha worth sharing**
+Widening a parser can turn bad input into accepted input. `Basic realm="unterminated, Bearer
+realm="https://a/t"` used to fail only because no Bearer challenge was found. Once a lone
+`Basic` became valid, the same bytes parsed fine: the quoted string closes early, and the
+leftover `https://a/t"` gets read as a new scheme name. The existing "rejects malformed" test
+caught it. The fix is to check what a scheme name may contain (an RFC 7230 `token`) instead of
+relying on a later step to fail. When you add an accepted case, rerun the old reject list
+before assuming it still means what it did.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`). Open M2 follow-up: Docker
+credential helpers (`credsStore`/`credHelpers`).

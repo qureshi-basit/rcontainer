@@ -59,33 +59,61 @@ pub struct BearerChallenge {
     pub service: Option<String>,
 }
 
-impl BearerChallenge {
-    /// Parses a `WWW-Authenticate` header value (RFC 7235) and returns its `Bearer` challenge.
+/// The auth scheme a registry's 401 asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Challenge {
+    /// Get a token from the realm, then send `Authorization: Bearer <token>`.
+    Bearer(BearerChallenge),
+    /// Send `Authorization: Basic <user:password>` to the registry itself (`registry:2` with
+    /// htpasswd). Its `realm` only names the login prompt, so it is not kept.
+    Basic,
+}
+
+impl Challenge {
+    /// Parses a `WWW-Authenticate` header value (RFC 7235). `Bearer` wins wherever it appears
+    /// in the list; otherwise `Basic`; any other scheme alone is an error.
     ///
-    /// The value may list several challenges (`Basic realm="x", Bearer realm="y"`); the others
-    /// are skipped. A new challenge starts wherever a token is *not* followed by `=`, since
-    /// commas separate both challenges and the `name=value` auth-params inside one.
+    /// The value may list several challenges (`Basic realm="x", Bearer realm="y"`). A new
+    /// challenge starts wherever a token is *not* followed by `=`, since commas separate both
+    /// challenges and the `name=value` auth-params inside one.
     ///
     /// shortcut: token68 credentials (`Negotiate abc==`) in a non-Bearer challenge are not
     /// understood; registries send auth-params, so handle token68 if one ever doesn't.
     pub fn parse(header: &str) -> Result<Self, String> {
         let err = |why: &str| format!("bad WWW-Authenticate {header:?}: {why}");
         let mut rest = header;
+        let mut basic = false;
         loop {
             rest = rest.trim_start_matches([' ', '\t', ',']);
             if rest.is_empty() {
-                return Err(err("no Bearer challenge"));
+                return if basic {
+                    Ok(Challenge::Basic)
+                } else {
+                    Err(err("no Bearer or Basic challenge"))
+                };
             }
             let end = rest.find([' ', '\t', ',']).unwrap_or(rest.len());
             let scheme = &rest[..end];
+            // An auth-scheme is an RFC 7230 token; anything else means we lost the thread.
+            if !scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            {
+                return Err(err(&format!("bad auth scheme {scheme:?}")));
+            }
             let (params, after) = parse_params(&rest[end..]).map_err(|e| err(&e))?;
             rest = after;
             if scheme.eq_ignore_ascii_case("bearer") {
-                return Self::from_params(params).map_err(err);
+                return BearerChallenge::from_params(params)
+                    .map(Challenge::Bearer)
+                    .map_err(err);
             }
+            basic |= scheme.eq_ignore_ascii_case("basic");
         }
     }
+}
 
+impl BearerChallenge {
     fn from_params(params: Params) -> Result<Self, &'static str> {
         let (mut realm, mut service) = (None, None);
         for (name, value) in params {
@@ -174,7 +202,10 @@ mod tests {
     use super::*;
 
     fn parse(s: &str) -> BearerChallenge {
-        BearerChallenge::parse(s).unwrap_or_else(|e| panic!("{e}"))
+        match Challenge::parse(s) {
+            Ok(Challenge::Bearer(c)) => c,
+            other => panic!("{s:?}: {other:?}"),
+        }
     }
 
     #[test]
@@ -261,11 +292,23 @@ mod tests {
     }
 
     #[test]
+    fn basic_only_when_there_is_no_bearer() {
+        // What `registry:2` with htpasswd sends, alone or next to a scheme we don't speak.
+        for basic in [
+            r#"Basic realm="Registry Realm""#,
+            r#"basic realm="registry", Digest realm="x", nonce="y""#,
+            r#"Digest realm="x", Basic realm="y""#,
+        ] {
+            assert_eq!(Challenge::parse(basic), Ok(Challenge::Basic), "{basic:?}");
+        }
+    }
+
+    #[test]
     fn rejects_malformed() {
         for bad in [
             "",
-            r#"Basic realm="registry""#,
-            r#"Basic realm="registry", Digest realm="x", nonce="y""#,
+            r#"Digest realm="x", nonce="y""#,
+            "Negotiate",
             r#"Basic realm="unterminated, Bearer realm="https://a/t""#,
             "Bearer",
             r#"Bearer service="x""#,
@@ -274,7 +317,7 @@ mod tests {
             "Bearer realm",
             r#"Bearer realm="file:///etc/passwd""#,
         ] {
-            assert!(BearerChallenge::parse(bad).is_err(), "accepted {bad:?}");
+            assert!(Challenge::parse(bad).is_err(), "accepted {bad:?}");
         }
     }
 }
