@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::mem;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{fchown, lchown, symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -23,9 +23,10 @@ const MAX_META: u64 = 1 << 20;
 /// Unpacks an uncompressed layer tar stream onto `rootfs`, applying whiteouts and opaque
 /// directories to what lower layers left there.
 ///
-/// File, directory and symlink mtimes are restored (from the header or a PAX `mtime` record).
-/// Ownership and xattrs are not restored, and device nodes and FIFOs are skipped: all of those
-/// need root. An entry that would be written through a symlink is rejected rather than
+/// File, directory and symlink mtimes are restored (from the header or a PAX `mtime` record),
+/// and so are owners (header or PAX `uid`/`gid`) where the kernel allows it: as root every
+/// entry gets its uid and gid, without root entries stay owned by the user unpacking them.
+/// Xattrs are not restored, and device nodes and FIFOs are skipped: both need root. An entry that would be written through a symlink is rejected rather than
 /// resolved, so a hostile layer can't plant `x -> /` and then write `x/etc/...`.
 pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
     let mut pending = Pending::default();
@@ -73,6 +74,8 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
                             kind: header.kind,
                             mode: header.mode,
                             mtime: time(pending.mtime.unwrap_or(header.mtime))?,
+                            uid: id(pending.uid.unwrap_or(header.uid))?,
+                            gid: id(pending.gid.unwrap_or(header.gid))?,
                             size,
                             link: &link,
                         };
@@ -99,6 +102,8 @@ struct Header {
     path: String,
     link: String,
     mode: u32,
+    uid: u64,
+    gid: u64,
     size: u64,
     mtime: u64,
     kind: u8,
@@ -134,6 +139,8 @@ impl Header {
             path,
             link: text(&b[157..257])?,
             mode: (number(&b[100..108])? & 0o7777) as u32,
+            uid: number(&b[108..116])?,
+            gid: number(&b[116..124])?,
             size: number(&b[124..136])?,
             mtime: number(&b[136..148])?,
             kind: b[156],
@@ -148,6 +155,8 @@ struct Pending {
     link: Option<String>,
     size: Option<u64>,
     mtime: Option<u64>,
+    uid: Option<u64>,
+    gid: Option<u64>,
 }
 
 impl Pending {
@@ -168,6 +177,8 @@ impl Pending {
                 b"path" => self.path = Some(value()?),
                 b"linkpath" => self.link = Some(value()?),
                 b"size" => self.size = Some(value()?.parse().map_err(|_| bad())?),
+                b"uid" => self.uid = Some(value()?.parse().map_err(|_| bad())?),
+                b"gid" => self.gid = Some(value()?.parse().map_err(|_| bad())?),
                 // "<secs>[.<frac>]": the fraction is dropped, and a pre-1970 (negative) time
                 // falls back to the header's field.
                 b"mtime" => self.mtime = value()?.split('.').next().and_then(|s| s.parse().ok()),
@@ -184,6 +195,8 @@ struct Item<'a> {
     kind: u8,
     mode: u32,
     mtime: SystemTime,
+    uid: u32,
+    gid: u32,
     size: u64,
     link: &'a str,
 }
@@ -228,11 +241,14 @@ fn extract(
             if !existing_dir {
                 fs::create_dir(&dest)?;
             }
+            // Before the deferred chmod: chown clears setuid/setgid bits.
+            owned(lchown(&dest, Some(item.uid), Some(item.gid)))?;
             dirs.push((dest, item.mode, item.mtime));
             Ok(0)
         }
         b'2' => {
             symlink(item.link, &dest)?;
+            owned(lchown(&dest, Some(item.uid), Some(item.gid)))?;
             set_symlink_mtime(&dest, item.mtime)?;
             Ok(0)
         }
@@ -247,6 +263,8 @@ fn extract(
             if io::copy(&mut layer.take(item.size), &mut file)? != item.size {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            // Before chmod: chown clears setuid/setgid bits.
+            owned(fchown(&file, Some(item.uid), Some(item.gid)))?;
             file.set_permissions(fs::Permissions::from_mode(item.mode))?;
             file.set_modified(item.mtime)?;
             Ok(item.size)
@@ -300,6 +318,18 @@ fn set_symlink_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Treats a chown we aren't allowed to make as done, like `tar` without root: EPERM when we
+/// lack CAP_CHOWN, EINVAL for an id our user namespace doesn't map. The entry then keeps the
+/// unpacking user as owner. Any other error is returned.
+fn owned(chown: io::Result<()>) -> io::Result<()> {
+    const EPERM: i32 = 1;
+    const EINVAL: i32 = 22;
+    match chown {
+        Err(e) if matches!(e.raw_os_error(), Some(EPERM | EINVAL)) => Ok(()),
+        result => result,
+    }
 }
 
 /// `rootfs/rel`, after checking that no existing ancestor of it inside the rootfs is a symlink.
@@ -382,6 +412,11 @@ fn time(secs: u64) -> io::Result<SystemTime> {
         .ok_or_else(|| invalid("tar mtime out of range"))
 }
 
+/// A tar uid or gid, refusing values that don't fit Linux's 32-bit ids.
+fn id(n: u64) -> io::Result<u32> {
+    u32::try_from(n).map_err(|_| invalid("tar uid/gid out of range"))
+}
+
 /// Tar pads every entry's data to a whole number of 512-byte blocks.
 fn padding(size: u64) -> u64 {
     (BLOCK - size % BLOCK) % BLOCK
@@ -424,9 +459,17 @@ pub(crate) mod tests {
 
     /// A tar archive built in memory, in the ustar format `tar` and Docker write.
     #[derive(Default)]
-    pub(crate) struct Tar(Vec<u8>);
+    pub(crate) struct Tar {
+        bytes: Vec<u8>,
+        owner: (u32, u32),
+    }
 
     impl Tar {
+        /// Sets the uid and gid written into the headers of the entries that follow.
+        pub(crate) fn owner(mut self, uid: u32, gid: u32) -> Self {
+            self.owner = (uid, gid);
+            self
+        }
         pub(crate) fn entry(
             self,
             path: &str,
@@ -450,6 +493,9 @@ pub(crate) mod tests {
             let mut h = [0u8; BLOCK as usize];
             h[..path.len()].copy_from_slice(path.as_bytes());
             h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+            let (uid, gid) = self.owner;
+            h[108..116].copy_from_slice(format!("{uid:07o}\0").as_bytes());
+            h[116..124].copy_from_slice(format!("{gid:07o}\0").as_bytes());
             h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
             h[136..148].copy_from_slice(format!("{mtime:011o}\0").as_bytes());
             h[156] = kind;
@@ -457,10 +503,10 @@ pub(crate) mod tests {
             h[257..265].copy_from_slice(b"ustar\x0000");
             let sum: u32 = h.iter().map(|&b| u32::from(b)).sum::<u32>() + 8 * 32;
             h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-            self.0.extend_from_slice(&h);
-            self.0.extend_from_slice(data);
-            self.0
-                .resize(self.0.len() + padding(data.len() as u64) as usize, 0);
+            self.bytes.extend_from_slice(&h);
+            self.bytes.extend_from_slice(data);
+            let padded = self.bytes.len() + padding(data.len() as u64) as usize;
+            self.bytes.resize(padded, 0);
             self
         }
         pub(crate) fn dir(self, path: &str) -> Self {
@@ -470,8 +516,9 @@ pub(crate) mod tests {
             self.entry(path, b'0', data.as_bytes(), "", 0o644)
         }
         pub(crate) fn bytes(mut self) -> Vec<u8> {
-            self.0.resize(self.0.len() + 2 * BLOCK as usize, 0);
-            self.0
+            let end = self.bytes.len() + 2 * BLOCK as usize;
+            self.bytes.resize(end, 0);
+            self.bytes
         }
     }
 
@@ -676,6 +723,52 @@ pub(crate) mod tests {
         fs::set_permissions(root.join("srv"), fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(time(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn restores_owners_it_is_allowed_to_and_keeps_setuid_bits() {
+        let tmp = TempDir::new("owner");
+        let root = &tmp.0;
+        let me = fs::metadata(root).unwrap();
+        let (uid, gid) = (me.uid(), me.gid());
+        let owner = |p: &str| {
+            let m = fs::symlink_metadata(root.join(p)).unwrap();
+            (m.uid(), m.gid())
+        };
+
+        // Our own ids: chown is allowed without root, and must run before the chmod, since
+        // chown clears setuid bits.
+        let layer = Tar::default()
+            .owner(uid, gid)
+            .entry("mine/", b'5', b"", "", 0o755)
+            .entry("mine/su", b'0', b"#!/bin/sh\n", "", 0o4755)
+            .entry("mine/link", b'2', b"", "su", 0o777)
+            .bytes();
+        unpack(layer.as_slice(), root).unwrap();
+        assert_eq!(owner("mine/su"), (uid, gid));
+        let su = fs::metadata(root.join("mine/su")).unwrap();
+        assert_eq!(su.mode() & 0o7777, 0o4755);
+
+        // Someone else's ids: only root may give them away. Without root the layer still
+        // unpacks and we keep ownership, like `tar` does.
+        let layer = Tar::default()
+            .owner(4242, 4242)
+            .dir("theirs/")
+            .entry("pax", b'x', b"13 uid=43430\n13 gid=43431\n", "", 0o644)
+            .file("theirs/data", "x\n")
+            .entry("theirs/link", b'2', b"", "data", 0o777)
+            .bytes();
+        unpack(layer.as_slice(), root).unwrap();
+        let expect = |ids| if uid == 0 { ids } else { (uid, gid) };
+        assert_eq!(owner("theirs"), expect((4242, 4242)));
+        assert_eq!(owner("theirs/data"), expect((43430, 43431)), "PAX wins");
+        assert_eq!(owner("theirs/link"), expect((4242, 4242)));
+
+        let too_big = Tar::default()
+            .entry("pax", b'x', b"18 uid=4294967296\n", "", 0o644)
+            .file("big", "x\n")
+            .bytes();
+        assert!(unpack(too_big.as_slice(), root).is_err());
     }
 
     #[test]

@@ -538,3 +538,35 @@ CLI that is about to exit with an error.
 **Next step**
 Run the live test again where the network is reachable (CI). It should now either pass or fail
 with an error naming the request that stalled. If it passes, mark M2 done.
+
+## 2026-12-18 — M2: restore file owners when unpacking layers
+
+**What changed**
+- `unpack` now reads each entry's uid/gid from the tar header (octal or GNU base-256) or a
+  PAX `uid`/`gid` record, and applies it with std's `fchown` (files) and `lchown` (dirs,
+  symlinks). No new crates and no `unsafe`: std has had both since Rust 1.73.
+- The chown runs before the chmod, so setuid/setgid bits in the layer survive.
+- Without root, a chown to someone else's id fails with EPERM (or EINVAL for an id a user
+  namespace doesn't map). That is treated as done, like `tar` without root, and the entry
+  stays owned by the user unpacking it. Any other chown error is still returned. Ids that
+  don't fit in 32 bits are rejected.
+- New unit test (`Tar` test builder gains `.owner(uid, gid)`): our own ids are applied and a
+  0o4755 file keeps its setuid bit; someone else's ids (header and PAX) unpack without error
+  and are checked as applied when the test runs as root, or as our own when it doesn't.
+
+**Why this step**
+CI's live pull is the last open M2 item, and I couldn't read its result from this session.
+Of the documented unpacker gaps, ownership is the one real images depend on when a root
+`run` uses the rootfs: service users own their data and cache dirs, and until now every file
+came out owned by whoever ran `pull`.
+
+**Gotcha worth sharing**
+Order matters: `chown` clears setuid and setgid bits on regular files, and on Linux it does
+so even when the "new" owner is the file's current owner. Unpack with chmod-then-chown and
+every `su`/`passwd`/`ping` in the image quietly loses its setuid bit. I checked the test
+catches it by swapping the two lines: the mode came back 0o755, not 0o4755.
+
+**Next step**
+Read the CI result of the live Docker Hub pull. If it passed, mark M2 done. If not, fix what
+its error names. The remaining unpacker gaps (xattrs such as `security.capability`, device
+nodes) only matter once unpacking runs as root.
