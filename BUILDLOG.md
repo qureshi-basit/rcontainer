@@ -724,3 +724,41 @@ longer accepted", which is what the registry's 401 + `WWW-Authenticate` response
 
 **Next step**
 Check the CI result of the live pull. If it passes, mark M2 done and start M3 (cgroups v2).
+
+## 2026-12-18 — M2: rootless layers can change read-only lower directories
+
+**What changed**
+- `unpack` applies a directory's mode at the end of its own layer, so a `0o555` directory is
+  read-only for every layer after it. Without root, a later layer that added a file there,
+  replaced one, or whited one out failed with `EACCES` (root bypasses the mode, so a root
+  pull worked). Now `unlock` adds `u+rwx` to each existing directory on the path before the
+  change, records the old mode, and puts it back after the layer. Deepest directories are
+  restored first, and a directory the layer lists itself keeps the layer's mode.
+- `remove_all` used `fs::remove_dir_all`, which can't empty a read-only subdirectory without
+  root. It now walks the tree itself and makes each directory writable before emptying it.
+  Whiting out a lower `0o555` tree works now too.
+- New test `later_layers_change_read_only_lower_dirs` (add, replace, whiteout, whiteout of a
+  read-only subtree, opaque dir, modes restored). It failed with `PermissionDenied` before
+  the fix (run as uid 1000) and passes after. The test `TempDir` now cleans up with
+  `remove_all`, so two tests no longer need their manual `chmod 755` before drop.
+
+**Why this step**
+M2's only open item is the live pull passing in CI, and that result isn't visible from this
+session. Pulls are meant to work without root, so I went looking for places where a root pull
+and a rootless pull behave differently. Directory modes are one: the unpacker already deferred
+them *within* a layer, but nothing handled them *across* layers.
+
+**Gotcha worth sharing**
+Deferring `chmod` on directories until the end of the tar stream is the standard trick for
+read-only dirs. It only covers one archive, though. Container images are a stack of archives
+unpacked onto the same tree, so layer 1's deferred `0o555` is already in place when layer 2
+starts. As root you never notice, because root ignores directory write bits. Rootless, the
+first upper layer that touches `/proc`, `/sys` or any `dr-xr-xr-x` directory fails. Test
+multi-layer unpacking as an ordinary user, not just one archive at a time.
+
+**Not tested**
+A real image whose upper layer writes into a read-only lower directory; the live alpine pull
+has a single layer.
+
+**Next step**
+Check the CI result of the live pull. If it passes, mark M2 done and start M3 (cgroups v2).

@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::mem;
-use std::os::unix::fs::{fchown, lchown, symlink, PermissionsExt};
+use std::os::unix::fs::{fchown, lchown, symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -40,6 +40,8 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
     // Directory modes and mtimes are applied last, so a read-only directory can still be
     // filled and adding its children doesn't move the mtime again.
     let mut dirs = Vec::new();
+    // Lower layers' directories made writable for this layer, with the modes to put back.
+    let mut unlocked = Vec::new();
 
     loop {
         let mut block = [0u8; BLOCK as usize];
@@ -64,12 +66,15 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
                     Entry::Ignore => 0,
                     Entry::Whiteout(rel) => {
                         if !written.contains(&rel) {
-                            remove_all(&safe_dest(rootfs, &rel)?)?;
+                            let dest = safe_dest(rootfs, &rel)?;
+                            unlock(rootfs, parent(&rel), &mut unlocked)?;
+                            remove_all(&dest)?;
                         }
                         0
                     }
                     Entry::Opaque(rel) => {
                         no_symlinks(rootfs, &rel)?;
+                        unlock(rootfs, &rel, &mut unlocked)?;
                         clear_lower(&rootfs.join(&rel), &rel, &written)?;
                         0
                     }
@@ -85,6 +90,7 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
                             link: &link,
                             xattrs: &pending.xattrs,
                         };
+                        unlock(rootfs, parent(&rel), &mut unlocked)?;
                         let consumed = extract(&mut layer, rootfs, &rel, item, &mut dirs)?;
                         written.extend(rel.ancestors().map(Path::to_path_buf));
                         consumed
@@ -95,12 +101,26 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
         }
     }
 
+    // A directory this layer lists gets the layer's mode below, not the lower one back.
+    unlocked.retain(|(path, _)| !dirs.iter().any(|(dir, ..)| dir == path));
     for (dir, mode, mtime) in dirs {
         // Time first: a mode like 0o000 would stop us opening the directory.
         File::open(&dir)?.set_modified(mtime)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
     }
+    // Deepest first: a restored parent without u+x would stop us reaching its children.
+    for (dir, mode) in unlocked.into_iter().rev() {
+        // Skip what this layer removed or replaced since unlocking it.
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+        }
+    }
     Ok(())
+}
+
+/// `rel`'s parent, or the empty path (the rootfs itself) for a top-level entry.
+fn parent(rel: &Path) -> &Path {
+    rel.parent().unwrap_or(Path::new(""))
 }
 
 /// The fields of a 512-byte tar header that unpacking uses.
@@ -507,10 +527,42 @@ fn no_symlinks(rootfs: &Path, rel: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes a file, symlink or whole directory tree; a missing path is fine.
+/// Makes every existing directory from `rootfs/rel`'s first component down to `rootfs/rel`
+/// writable and searchable for us, recording each changed mode in `unlocked` so it can be put
+/// back. Without root, a lower layer's read-only directory (`/proc` and `/sys` are 0o555 in
+/// most images) would otherwise refuse this layer's changes inside it. Root needs none of it.
+fn unlock(rootfs: &Path, rel: &Path, unlocked: &mut Vec<(PathBuf, u32)>) -> io::Result<()> {
+    let mut path = rootfs.to_path_buf();
+    for component in rel.components() {
+        path.push(component);
+        let mode = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => m.mode() & 0o7777,
+            // Missing (to be created) or not a directory (to be replaced): nothing below exists.
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))?;
+            unlocked.push((path.clone(), mode));
+        }
+    }
+    Ok(())
+}
+
+/// Removes a file, symlink or whole directory tree; a missing path is fine. Directories in the
+/// tree are made writable first, since without root a read-only one keeps its children.
 fn remove_all(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(m) if m.is_dir() => {
+            if m.mode() & 0o700 != 0o700 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            for child in fs::read_dir(path)? {
+                remove_all(&child?.path())?;
+            }
+            fs::remove_dir(path)
+        }
         Ok(_) => fs::remove_file(path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -687,7 +739,7 @@ pub(crate) mod tests {
         pub(crate) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("rcontainer-unpack-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
+            let _ = remove_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
@@ -695,7 +747,8 @@ pub(crate) mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            // Not `remove_dir_all`, which can't empty the read-only dirs tests leave.
+            let _ = remove_all(&self.0);
         }
     }
 
@@ -808,6 +861,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn later_layers_change_read_only_lower_dirs() {
+        let tmp = TempDir::new("readonly");
+        let root = &tmp.0;
+        let lower = Tar::default()
+            .entry("ro/", b'5', b"", "", 0o555)
+            .file("ro/old", "o\n")
+            .file("ro/gone", "g\n")
+            .entry("ro/sub/", b'5', b"", "", 0o555)
+            .file("ro/sub/f", "f\n")
+            .entry("opq/", b'5', b"", "", 0o555)
+            .file("opq/old", "o\n")
+            .bytes();
+        unpack(lower.as_slice(), root).unwrap();
+
+        // Without root, every one of these needs write access to a 0o555 directory.
+        let upper = Tar::default()
+            .file("ro/new", "n\n")
+            .file("ro/old", "replaced\n")
+            .file("ro/.wh.gone", "")
+            .file("ro/.wh.sub", "") // a read-only tree, removed whole
+            .file("opq/.wh..wh..opq", "")
+            .bytes();
+        unpack(upper.as_slice(), root).unwrap();
+
+        assert_eq!(read(root.join("ro/new")), "n\n");
+        assert_eq!(read(root.join("ro/old")), "replaced\n");
+        assert!(!root.join("ro/gone").exists());
+        assert!(!root.join("ro/sub").exists());
+        assert!(!root.join("opq/old").exists());
+        let mode = |p: &str| fs::metadata(root.join(p)).unwrap().mode() & 0o7777;
+        assert_eq!(mode("ro"), 0o555, "the lower layer's mode is put back");
+        assert_eq!(mode("opq"), 0o555);
+    }
+
+    #[test]
     fn refuses_to_write_through_symlinks() {
         let tmp = TempDir::new("escape");
         let (root, outside) = (tmp.0.join("root"), tmp.0.join("outside"));
@@ -877,8 +965,6 @@ pub(crate) mod tests {
             fs::metadata(root.join("srv")).unwrap().mode() & 0o7777,
             0o555
         );
-        // TempDir's drop can't empty a read-only dir.
-        fs::set_permissions(root.join("srv"), fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(time(u64::MAX).is_err());
     }
@@ -1068,7 +1154,6 @@ pub(crate) mod tests {
         }
         assert_eq!(xattr(&root.join("ro/link"), "user.l"), None);
         assert_eq!(read(root.join("ro/file")), "x");
-        fs::set_permissions(root.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
 
         assert_eq!(pax(&[("k", b"v")]), b"6 k=v\n");
         // A 10-byte record would say "10", making it 11 bytes long.

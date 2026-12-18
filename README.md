@@ -39,7 +39,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   layer tarballs into a temp directory (including file, directory and symlink mtimes, and
   owners: our own ids applied with setuid kept, others' ids skipped without root, and `user.*`
   xattrs, including binary values, with root-only ones skipped without root; FIFOs, and
-  device nodes, which are made as root and skipped otherwise). They do not
+  device nodes, which are made as root and skipped otherwise; and later layers changing a
+  lower layer's read-only directory without root). They do not
   need root, network access or namespaces, and run in CI on every push.
 
 What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
@@ -89,6 +90,9 @@ image, unpack it, run it isolated with limits and networking.
     `lsetxattr` after the chown, which would clear file capabilities; ones the kernel refuses
     without root, or the filesystem doesn't support, are skipped. FIFOs are made with
     `mknod`; device nodes too when we have CAP_MKNOD (root), and are skipped without it.
+    A lower layer's read-only directory (e.g. `0o555`) is made writable while a later layer
+    adds, replaces or whites out entries inside it, then gets its mode back, so rootless
+    pulls don't fail with `EACCES` where root would pass.
   - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
     `unpack`. Buffers the whole layer in memory for now.
@@ -129,8 +133,8 @@ image, unpack it, run it isolated with limits and networking.
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
   `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, FIFOs and device
-  nodes, a DNS-lookup timeout, Happy Eyeballs connects, and refreshing expired pull tokens
-  done; the opt-in live Docker Hub
+  nodes, a DNS-lookup timeout, Happy Eyeballs connects, refreshing expired pull tokens, and
+  rootless writes into lower layers' read-only directories done; the opt-in live Docker Hub
   pull test passes locally and is wired into CI, and M2 closes once it passes there)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
