@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked || cargo build
+      - name: Test
+        run: cargo test
+      - name: Clippy
+        run: cargo clippy --all-targets
+      - name: Format check
+        run: cargo fmt --check
+        continue-on-error: true

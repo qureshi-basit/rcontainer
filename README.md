@@ -1,0 +1,51 @@
+# rcontainer
+
+[![CI](https://github.com/qureshi-basit/rcontainer/actions/workflows/ci.yml/badge.svg)](https://github.com/qureshi-basit/rcontainer/actions/workflows/ci.yml)
+
+An open-source, Docker-style container runtime for Linux, written in Rust.
+Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
+
+## What works today
+
+- `rcontainer run <rootfs> <cmd> [args...]` parses its arguments and runs `cmd`:
+  - in new **UTS, PID and mount** namespaces (`unshare(2)`),
+  - with hostname `rcontainer`, `chroot` into `<rootfs>`, cwd `/`,
+  - with `/proc` mounted inside the rootfs when the rootfs has a `/proc` dir (best effort),
+  - as root, or rootless via a **user namespace** mapping your uid/gid to 0 (needs
+    unprivileged user namespaces enabled on the host).
+- The container's exit code is passed through.
+- Unit tests cover argument parsing and the `Spec` struct. They do not need root and do
+  not create namespaces.
+
+What it does **not** do yet: no images (you supply an unpacked rootfs directory), no
+cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
+networking namespace, no `pivot_root` (chroot only, so not a hard security boundary),
+no OCI spec. Linux only.
+
+Quick try (as root, with an Alpine minirootfs unpacked into `./alpine`):
+
+    cargo build
+    sudo ./target/debug/rcontainer run ./alpine /bin/sh -c 'hostname; echo pid=$$'
+
+## Scope
+
+A small, readable runtime that grows into something OCI-runtime-spec compatible: pull an
+image, unpack it, run it isolated with limits and networking.
+
+## Architecture
+
+- `src/main.rs` — CLI parsing (`parse_args` -> `Spec`), then `run`:
+  1. `unshare(CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS [| CLONE_NEWUSER])` in our process,
+  2. write uid/gid maps when rootless, make `/` mount propagation private,
+  3. spawn the command; in the child (`pre_exec`) set hostname, `chroot`, `chdir("/")`,
+     mount `proc`. The child is PID 1 of the new PID namespace.
+- No crates: the few syscalls are declared in an `extern "C"` block against the libc std
+  already links.
+
+## Milestones
+
+- **M1 — run in namespaces + chroot (done, not yet compiled here: cargo was not installed when this was written)**
+- M2 — OCI image pull/unpack (registry v2 API, layer tarballs, whiteouts)
+- M3 — cgroups v2 limits (memory, cpu, pids)
+- M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
+- M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)

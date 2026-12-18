@@ -1,0 +1,162 @@
+//! rcontainer M1: `rcontainer run <rootfs> <cmd...>` in new UTS/PID/mount namespaces + chroot.
+//! Linux only. std-only: syscalls go through a tiny extern "C" block (libc is linked by std).
+
+use std::ffi::CString;
+use std::os::raw::{c_char, c_int, c_ulong, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{exit, Command};
+
+const USAGE: &str = "usage: rcontainer run <rootfs> <cmd> [args...]";
+
+const CLONE_NEWNS: c_int = 0x0002_0000;
+const CLONE_NEWUTS: c_int = 0x0400_0000;
+const CLONE_NEWUSER: c_int = 0x1000_0000;
+const CLONE_NEWPID: c_int = 0x2000_0000;
+const MS_REC: c_ulong = 16384;
+const MS_PRIVATE: c_ulong = 1 << 18;
+
+extern "C" {
+    fn unshare(flags: c_int) -> c_int;
+    fn sethostname(name: *const c_char, len: usize) -> c_int;
+    fn chroot(path: *const c_char) -> c_int;
+    fn chdir(path: *const c_char) -> c_int;
+    fn mount(
+        src: *const c_char,
+        target: *const c_char,
+        fstype: *const c_char,
+        flags: c_ulong,
+        data: *const c_void,
+    ) -> c_int;
+    fn geteuid() -> u32;
+    fn getegid() -> u32;
+}
+
+/// The container spec built from the CLI. Later milestones grow this toward an OCI runtime-spec.
+#[derive(Debug, PartialEq)]
+pub struct Spec {
+    pub rootfs: PathBuf,
+    pub args: Vec<String>,
+    pub hostname: String,
+}
+
+impl Spec {
+    pub fn new(rootfs: PathBuf, args: Vec<String>) -> Self {
+        Spec { rootfs, args, hostname: "rcontainer".into() }
+    }
+}
+
+/// Parses argv without the program name.
+pub fn parse_args(args: &[String]) -> Result<Spec, String> {
+    match args {
+        [sub, rootfs, cmd @ ..] if sub.as_str() == "run" && !cmd.is_empty() => {
+            Ok(Spec::new(PathBuf::from(rootfs), cmd.to_vec()))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn check(ret: c_int, what: &str) -> std::io::Result<()> {
+    if ret == 0 {
+        Ok(())
+    } else {
+        let e = std::io::Error::last_os_error();
+        Err(std::io::Error::new(e.kind(), format!("{what}: {e}")))
+    }
+}
+
+fn run(spec: &Spec) -> std::io::Result<i32> {
+    let (uid, gid) = unsafe { (geteuid(), getegid()) };
+    let rootless = uid != 0;
+    let mut flags = CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS;
+    if rootless {
+        flags |= CLONE_NEWUSER;
+    }
+    // Our own process enters the new UTS/mount (and user) ns; the PID ns applies to the child we spawn.
+    check(unsafe { unshare(flags) }, "unshare")?;
+    if rootless {
+        std::fs::write("/proc/self/setgroups", "deny")?;
+        std::fs::write("/proc/self/uid_map", format!("0 {uid} 1"))?;
+        std::fs::write("/proc/self/gid_map", format!("0 {gid} 1"))?;
+    }
+    // Stop our mounts (proc) from propagating back to the host.
+    let root = CString::new("/").unwrap();
+    check(
+        unsafe { mount(std::ptr::null(), root.as_ptr(), std::ptr::null(), MS_REC | MS_PRIVATE, std::ptr::null()) },
+        "make / private",
+    )?;
+
+    // Everything pre_exec touches is allocated before fork.
+    let rootfs = CString::new(spec.rootfs.as_os_str().as_bytes())?;
+    let hostname = spec.hostname.clone().into_bytes();
+    let proc_ = CString::new("proc").unwrap();
+    let proc_dir = CString::new("/proc").unwrap();
+
+    let mut cmd = Command::new(&spec.args[0]);
+    cmd.args(&spec.args[1..]).env_clear().env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    unsafe {
+        cmd.pre_exec(move || {
+            check(sethostname(hostname.as_ptr() as *const c_char, hostname.len()), "sethostname")?;
+            check(chroot(rootfs.as_ptr()), "chroot")?;
+            check(chdir(root.as_ptr()), "chdir")?;
+            // Best effort: rootfs may not have /proc.
+            mount(proc_.as_ptr(), proc_dir.as_ptr(), proc_.as_ptr(), 0, std::ptr::null());
+            Ok(())
+        });
+    }
+    let status = cmd.status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let spec = match parse_args(&args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            exit(2);
+        }
+    };
+    if !spec.rootfs.is_dir() {
+        eprintln!("rootfs {} is not a directory", spec.rootfs.display());
+        exit(2);
+    }
+    match run(&spec) {
+        Ok(code) => exit(code),
+        Err(e) => {
+            eprintln!("rcontainer: {e}");
+            exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_run() {
+        let spec = parse_args(&s(&["run", "/tmp/rootfs", "/bin/sh", "-c", "echo hi"])).unwrap();
+        assert_eq!(spec.rootfs, PathBuf::from("/tmp/rootfs"));
+        assert_eq!(spec.args, s(&["/bin/sh", "-c", "echo hi"]));
+    }
+
+    #[test]
+    fn rejects_bad_args() {
+        assert!(parse_args(&s(&[])).is_err());
+        assert!(parse_args(&s(&["run", "/tmp/rootfs"])).is_err());
+        assert!(parse_args(&s(&["exec", "/tmp/rootfs", "sh"])).is_err());
+    }
+
+    #[test]
+    fn spec_defaults() {
+        let spec = Spec::new("/r".into(), s(&["sh"]));
+        assert_eq!(spec.hostname, "rcontainer");
+        assert_eq!(spec, Spec { rootfs: "/r".into(), args: s(&["sh"]), hostname: "rcontainer".into() });
+    }
+}
