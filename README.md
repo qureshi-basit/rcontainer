@@ -16,7 +16,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
 - The container's exit code is passed through.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
-  whiteout/path classification, gzip/DEFLATE
+  whiteout/path classification, SHA-256 blob digests (FIPS 180-4 vectors and `sha256sum`),
+  gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
   layer tarballs into a temp directory. They do not
   need root, network access or namespaces, and run in CI on every push.
@@ -59,6 +60,9 @@ image, unpack it, run it isolated with limits and networking.
   - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
     `unpack`. Buffers the whole layer in memory for now.
+  - `digest` — std-only SHA-256 (`Sha256` is an `io::Write`, so a blob can be hashed as it
+    streams) and `verify(digest, bytes)`, which checks a downloaded blob against its
+    descriptor's `sha256:` digest. sha512 digests are refused for now.
   - `json` — a strict std-only JSON reader (`Value` tree, exact integer sizes, nesting limit).
   - `manifest` — parses an OCI/Docker v2 image index (pick an `os`/`architecture`) or image
     manifest (config + ordered layer descriptors), validating every digest. Library only.
@@ -70,7 +74,8 @@ image, unpack it, run it isolated with limits and networking.
 - **M1 — run in namespaces + chroot (done)**
 - M2 — OCI image pull/unpack (registry v2 API, layer tarballs, whiteouts) (in progress:
   image-reference parsing, Bearer-challenge/token-URL parsing, layer whiteout
-  classification, layer-tar unpacking, gzip decoding and index/manifest parsing done;
+  classification, layer-tar unpacking, gzip decoding, index/manifest parsing and sha256
+  blob verification done;
   HTTP fetch and `pull` next)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)

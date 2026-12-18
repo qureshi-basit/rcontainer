@@ -2,6 +2,7 @@
 //! without root. The `rcontainer` binary (`src/main.rs`) drives the namespaces.
 
 pub mod auth;
+pub mod digest;
 pub mod gzip;
 pub mod json;
 pub mod layer;
