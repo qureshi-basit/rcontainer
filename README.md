@@ -24,8 +24,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   scripted fake registry and TLS against a loopback rustls server. An opt-in end-to-end
   test (`cargo test --test live_registry -- --ignored`) pulls `alpine:3.21` and the
   multi-layer `python:3.13-alpine3.21` from Docker Hub rootlessly and checks the results.
-  Both passed locally on 2026-12-18 (about 20 s together, last run after layers began
-  streaming to disk). CI runs them too, but no CI
+  Both passed locally on 2026-12-18 (about 19 s together, last run after compressed blobs
+  began streaming to disk too). CI runs them too, but no CI
   pass has been seen from here yet.
   `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
@@ -105,8 +105,7 @@ image, unpack it, run it isolated with limits and networking.
   - `gzip` — `gunzip_to` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) into any `io::Write`, keeping only DEFLATE's 32 KiB window of
     output in memory, and checks CRC-32 and length. The compressed input is any `io::Read`,
-    read through an 8 KiB buffer, so neither side has to fit in memory. (`registry` still
-    downloads each compressed blob into memory before decoding it.)
+    read through an 8 KiB buffer, so neither side has to fit in memory.
   - `digest` — std-only SHA-256 (`Sha256` is an `io::Write`, so a blob can be hashed as it
     streams) and `verify(digest, bytes)`, which checks a downloaded blob against its
     descriptor's `sha256:` digest. sha512 digests are refused for now.
@@ -114,7 +113,9 @@ image, unpack it, run it isolated with limits and networking.
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
     on the header section. Bodies are capped too, before they are buffered: a 2xx body by the
     caller's limit (a blob's descriptor `size`, 4 MiB for manifests and tokens), any other
-    status's body by 64 KiB. `get` speaks plain `http://` over `TcpStream` and `https://` over
+    status's body by 64 KiB. `get_to`/`read_response_to` stream a 2xx body into any
+    `io::Write` instead of buffering it (`get`/`read_response` buffer it, for small documents).
+    `get` speaks plain `http://` over `TcpStream` and `https://` over
     rustls (TLS 1.2/1.3, Mozilla roots via `webpki-roots`, host name checked), with 30 s
     name-resolution (lookup on a helper thread), connect and idle read/write timeouts.
     Connects with Happy Eyeballs (RFC 8305): addresses alternate IPv6/IPv4 and a new attempt
@@ -123,11 +124,13 @@ image, unpack it, run it isolated with limits and networking.
   - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (anonymous
     Bearer token on a 401, replaced with a fresh one if it expires mid-pull, one retry per
     request), picks `linux/<host arch>` from an index and returns the
-    config and layer descriptors; `blob` downloads one and checks its size and digest; `pull`
+    config and layer descriptors; `blob_to` streams one into any writer, hashing it on the
+    way, and checks its size and digest (`blob` collects it in memory); `pull`
     fetches the config, then applies every layer to a rootfs (gzip or plain tar by media type,
-    zstd refused) once its uncompressed bytes match the config's `diff_id`. The uncompressed
-    tar is hashed while it streams to a staging file (`<rootfs>.layer.tar`, beside the
-    rootfs, removed afterwards), so peak memory is about one compressed layer. Follows
+    zstd refused) once its uncompressed bytes match the config's `diff_id`. The compressed
+    blob and the uncompressed tar are each hashed while they stream to a staging file
+    (`<rootfs>.layer.blob` and `<rootfs>.layer.tar`, beside the rootfs, removed afterwards),
+    so memory use doesn't grow with layer size. Follows
     redirects (at most 5, never https -> http) and sends the token only to the registry host,
     not to the CDN a blob redirects to. Loopback registries use `http://`, everything else
     `https://`.
@@ -155,7 +158,8 @@ image, unpack it, run it isolated with limits and networking.
   challenge when a registry sends several (`Basic` and `Bearer`), and capping every response
   body before it is buffered (blobs at their descriptor size), and checking image names
   against the distribution grammar (registry host, repository separators, length), and
-  decoding gzip from any `io::Read` instead of an in-memory slice done; the opt-in live Docker Hub
+  decoding gzip from any `io::Read` instead of an in-memory slice, and streaming each
+  compressed layer blob to a staging file instead of memory done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)

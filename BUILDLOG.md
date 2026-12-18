@@ -1052,3 +1052,37 @@ before the trailer check ran.
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2). Otherwise: stream blob bodies from `http` through SHA-256 into `gunzip_to`,
 so a pull no longer holds one compressed layer in memory.
+
+## 2026-12-18 — M2: stream layer blobs to disk instead of memory
+
+**What changed**
+- `http::read_response_to` / `http::get_to` copy a 2xx body into any `&mut dyn Write` as it
+  arrives, in all three framings (`Content-Length`, `chunked`, read-to-EOF), with the same
+  size cap. Error and redirect bodies stay buffered in `Response::body`. `get`/`read_response`
+  are now thin buffering wrappers.
+- The registry `Transport` takes that sink. `Registry::blob_to` streams a blob through a
+  hashing, counting writer and checks size and digest at the end; `blob` wraps it for the
+  config.
+- `pull` downloads each compressed layer to `<rootfs>.layer.blob`, verifies it, then gunzips
+  from the file into `<rootfs>.layer.tar`. Both staging files are removed on success and failure.
+- New tests: the streaming split in every framing, and a pull whose base layer is forged
+  (same size, one flipped bit) failing on the digest with an empty rootfs and no staging files
+  left. fmt, clippy `-D warnings` and 84 tests pass; the opt-in live Docker Hub pulls
+  (`alpine:3.21`, `python:3.13-alpine3.21`) pass rootless in about 19 s.
+
+**Why this step**
+It was the next step the last entry named, and the last place a pull's memory use grew with
+layer size. A multi-GB layer used to need multi-GB of RAM just for the compressed bytes.
+
+**Gotcha worth sharing**
+The obvious design is a single pipe: socket -> SHA-256 -> gunzip -> tar, with nothing on disk.
+I didn't build it, because the digest is only known after the last byte arrives, and by then a
+hand-written DEFLATE decoder would already have parsed every byte the registry (or a CDN in
+front of it) chose to send. Staging the compressed blob costs one extra disk write per layer,
+and in exchange the decompressor only ever sees bytes that match the manifest's digest. The
+existing `diff_id` check works the same way one level down: the tar parser only sees output
+whose hash already matched.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`).
