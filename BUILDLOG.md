@@ -293,3 +293,38 @@ port match the registry's, not once per logical request.
 `rcontainer pull <image> <dir>`: `resolve`, then `blob` + `gunzip` + `unpack` each layer in
 order into the directory, so `run` can use the result. That works against a local
 `registry:2` over plain HTTP; Docker Hub needs the TLS transport after it.
+
+## 2026-12-18 — M2: `rcontainer pull <image> <dir>`
+
+**What changed**
+- `Registry::pull(rootfs)`: `resolve`, then for each layer bottom-up `blob` (size + digest
+  check) -> decompress by media type -> `unpack`. OCI `...tar` and `...tar+gzip` and Docker's
+  `...diff.tar.gzip` are handled; `+zstd` is refused with a clear error.
+- New CLI subcommand `rcontainer pull <image> <dir>` (`parse_args` now returns a `Cli` enum).
+  It refuses a non-empty `<dir>` so layers never land on unrelated files, and a malformed
+  reference reports the parser's reason rather than the usage line.
+- 5 new tests (56 in total): a two-layer pull through the fake registry (the `cargo package`
+  `.tar.gz` fixture as a gzip'd base, then a plain-tar layer that whites out one of its
+  files), codec selection, and CLI parsing / the non-empty-dir guard. The in-memory `Tar`
+  builder from the unpack tests is now `pub(crate)` so registry tests reuse it.
+
+**Why this step**
+Every M2 building block already existed as a library; this is the step that makes them a
+feature someone can run, and it gives `run` a way to get a rootfs other than unpacking a
+tarball by hand. It also exercises gzip, tar, whiteouts and digests together for the first
+time.
+
+**Gotcha worth sharing**
+The manifest's layer digest is the hash of the *compressed* blob, not of the tar inside it.
+That's the useful order: you can verify every byte before handing it to a gzip decoder and
+a tar parser, the two pieces of code most likely to have bugs a hostile blob could poke
+at. The uncompressed tar hash (`diff_ids`) lives in the image config, which a pull that
+only wants a rootfs never needs to download.
+
+**Not tested**
+No live registry was used: the network path is covered by the fake transport, and a real
+pull only reaches loopback registries until TLS exists.
+
+**Next step**
+A TLS transport for `https://` registries (Docker Hub, ghcr.io), the last M2 gap; after
+that, save the image config so `run` can default to its `Cmd`/`Env`.

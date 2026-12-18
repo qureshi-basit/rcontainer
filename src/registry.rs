@@ -5,13 +5,16 @@
 
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 use crate::auth::BearerChallenge;
 use crate::digest;
+use crate::gzip;
 use crate::http::{self, Response, Url};
 use crate::json::Value;
 use crate::manifest::{self, Descriptor, Manifest};
 use crate::reference::Reference;
+use crate::unpack::unpack;
 
 /// Sends one `GET` with the given headers and returns the whole response.
 pub trait Transport: FnMut(&Url, &[(&str, &str)]) -> io::Result<Response> {}
@@ -88,6 +91,20 @@ impl<T: Transport> Registry<T> {
         }
         digest::verify(&d.digest, &body).map_err(invalid)?;
         Ok(body)
+    }
+
+    /// Pulls the image onto `rootfs`: each layer, bottom first, is downloaded, verified,
+    /// decompressed and unpacked over the ones below it. Returns how many layers it applied.
+    ///
+    /// The digest check covers the compressed blob, before a byte of it reaches the gzip or
+    /// tar parsers. The config blob (and its uncompressed `diff_ids`) isn't fetched yet.
+    pub fn pull(&mut self, rootfs: &Path) -> io::Result<usize> {
+        let (_config, layers) = self.resolve()?;
+        for layer in &layers {
+            let tar = decompress(&layer.media_type, self.blob(layer)?)?;
+            unpack(tar.as_slice(), rootfs)?;
+        }
+        Ok(layers.len())
     }
 
     /// Fetches and parses a manifest by tag or digest; a digest is checked against the body.
@@ -181,6 +198,20 @@ impl<T: Transport> Registry<T> {
             url = next;
         }
         Err(invalid(format!("more than {MAX_REDIRECTS} redirects")))
+    }
+}
+
+/// Turns a layer blob into a tar stream according to its media type: OCI `...tar` and
+/// `...tar+gzip`, and Docker's `...diff.tar.gzip`. zstd layers are refused for now.
+fn decompress(media_type: &str, blob: Vec<u8>) -> io::Result<Vec<u8>> {
+    if media_type.ends_with("+gzip") || media_type.ends_with(".tar.gzip") {
+        gzip::gunzip(blob.as_slice())
+    } else if media_type.ends_with(".tar") {
+        Ok(blob)
+    } else {
+        Err(invalid(format!(
+            "unsupported layer media type {media_type}"
+        )))
     }
 }
 
@@ -323,6 +354,60 @@ mod tests {
         // The token goes to the registry, never to the token server or the CDN.
         let auths: Vec<_> = log.iter().map(|(_, a)| a.is_some()).collect();
         assert_eq!(auths, [false, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn pull_unpacks_gzip_and_plain_layers_in_order() {
+        use crate::unpack::tests::{Tar, TempDir};
+
+        let base = include_bytes!("../testdata/fixture-0.1.0.tar.gz").to_vec();
+        let upper = Tar::default()
+            .file("fixture-0.1.0/src/.wh.lib.rs", "")
+            .file("etc/motd", "pulled\n")
+            .bytes();
+        let image = format!(
+            r#"{{"schemaVersion": 2, "config": {}, "layers": [{}, {}]}}"#,
+            descriptor_json("application/vnd.oci.image.config.v1+json", b"{}"),
+            descriptor_json("application/vnd.docker.image.rootfs.diff.tar.gzip", &base),
+            descriptor_json("application/vnd.oci.image.layer.v1.tar", &upper),
+        );
+        let blobs = [base, upper];
+        let mut reg = fake("localhost:5000/app:1", &Log::default(), |url, _| {
+            if url.ends_with("/manifests/1") {
+                return resp(200, &[], image.as_bytes());
+            }
+            match blobs
+                .iter()
+                .find(|b| url.ends_with(&digest::sha256_digest(b)))
+            {
+                Some(b) => resp(200, &[], b),
+                None => resp(404, &[], b""),
+            }
+        });
+
+        let tmp = TempDir::new("pull");
+        assert_eq!(reg.pull(&tmp.0).unwrap(), 2);
+        let pkg = tmp.0.join("fixture-0.1.0");
+        assert!(pkg.join("Cargo.toml").is_file(), "base layer unpacked");
+        assert!(
+            !pkg.join("src/lib.rs").exists(),
+            "upper layer whited it out"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.0.join("etc/motd")).unwrap(),
+            "pulled\n"
+        );
+    }
+
+    #[test]
+    fn decompress_picks_codec_from_media_type() {
+        let tar = b"raw tar".to_vec();
+        let plain = decompress("application/vnd.oci.image.layer.v1.tar", tar.clone());
+        assert_eq!(plain.unwrap(), tar);
+        let err = decompress("application/vnd.oci.image.layer.v1.tar+zstd", tar).unwrap_err();
+        assert!(err.to_string().contains("unsupported"));
+        // Not gzip despite the media type: gunzip's own header check catches it.
+        assert!(decompress("application/vnd.oci.image.layer.v1.tar+gzip", b"x".to_vec()).is_err());
     }
 
     #[test]

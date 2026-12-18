@@ -5,10 +5,14 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_ulong, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
-const USAGE: &str = "usage: rcontainer run <rootfs> <cmd> [args...]";
+use rcontainer::reference::Reference;
+use rcontainer::registry::Registry;
+
+const USAGE: &str = "usage: rcontainer run <rootfs> <cmd> [args...]
+       rcontainer pull <image> <dir>";
 
 const CLONE_NEWNS: c_int = 0x0002_0000;
 const CLONE_NEWUTS: c_int = 0x0400_0000;
@@ -51,14 +55,41 @@ impl Spec {
     }
 }
 
+/// A parsed command line.
+#[derive(Debug, PartialEq)]
+pub enum Cli {
+    Run(Spec),
+    Pull { image: Reference, dest: PathBuf },
+}
+
 /// Parses argv without the program name.
-pub fn parse_args(args: &[String]) -> Result<Spec, String> {
+pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     match args {
-        [sub, rootfs, cmd @ ..] if sub.as_str() == "run" && !cmd.is_empty() => {
-            Ok(Spec::new(PathBuf::from(rootfs), cmd.to_vec()))
+        [sub, rootfs, cmd @ ..] if sub == "run" && !cmd.is_empty() => {
+            Ok(Cli::Run(Spec::new(PathBuf::from(rootfs), cmd.to_vec())))
         }
+        [sub, image, dest] if sub == "pull" => Ok(Cli::Pull {
+            image: Reference::parse(image)?,
+            dest: PathBuf::from(dest),
+        }),
         _ => Err(USAGE.into()),
     }
+}
+
+/// Pulls `image` into `dest`, which must be missing or empty so layers never land on top
+/// of unrelated files.
+fn pull(image: Reference, dest: &Path) -> std::io::Result<()> {
+    if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
+        return Err(std::io::Error::other(format!(
+            "{} is not empty",
+            dest.display()
+        )));
+    }
+    std::fs::create_dir_all(dest)?;
+    let name = image.to_string();
+    let layers = Registry::new(image).pull(dest)?;
+    println!("pulled {name} ({layers} layers) into {}", dest.display());
+    Ok(())
 }
 
 fn check(ret: c_int, what: &str) -> std::io::Result<()> {
@@ -136,7 +167,14 @@ fn run(spec: &Spec) -> std::io::Result<i32> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let spec = match parse_args(&args) {
-        Ok(s) => s,
+        Ok(Cli::Run(s)) => s,
+        Ok(Cli::Pull { image, dest }) => match pull(image, &dest) {
+            Ok(()) => exit(0),
+            Err(e) => {
+                eprintln!("rcontainer: {e}");
+                exit(1);
+            }
+        },
         Err(e) => {
             eprintln!("{e}");
             exit(2);
@@ -165,9 +203,26 @@ mod tests {
 
     #[test]
     fn parses_run() {
-        let spec = parse_args(&s(&["run", "/tmp/rootfs", "/bin/sh", "-c", "echo hi"])).unwrap();
+        let cli = parse_args(&s(&["run", "/tmp/rootfs", "/bin/sh", "-c", "echo hi"])).unwrap();
+        let Cli::Run(spec) = cli else {
+            panic!("expected run, got {cli:?}")
+        };
         assert_eq!(spec.rootfs, PathBuf::from("/tmp/rootfs"));
         assert_eq!(spec.args, s(&["/bin/sh", "-c", "echo hi"]));
+    }
+
+    #[test]
+    fn parses_pull() {
+        assert_eq!(
+            parse_args(&s(&["pull", "alpine:3.21", "./alpine"])).unwrap(),
+            Cli::Pull {
+                image: Reference::parse("alpine:3.21").unwrap(),
+                dest: "./alpine".into()
+            }
+        );
+        // A bad reference reports why, not just the usage line.
+        let err = parse_args(&s(&["pull", "Alpine", "./a"])).unwrap_err();
+        assert_ne!(err, USAGE);
     }
 
     #[test]
@@ -175,6 +230,20 @@ mod tests {
         assert!(parse_args(&s(&[])).is_err());
         assert!(parse_args(&s(&["run", "/tmp/rootfs"])).is_err());
         assert!(parse_args(&s(&["exec", "/tmp/rootfs", "sh"])).is_err());
+        assert!(parse_args(&s(&["pull", "alpine"])).is_err());
+        assert!(parse_args(&s(&["pull", "alpine", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn pull_refuses_a_non_empty_dir() {
+        let dir = std::env::temp_dir().join(format!("rcontainer-pull-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep"), "x").unwrap();
+        // Fails before any network access.
+        let err = pull(Reference::parse("alpine").unwrap(), &dir).unwrap_err();
+        assert!(err.to_string().contains("not empty"));
+        assert!(dir.join("keep").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
