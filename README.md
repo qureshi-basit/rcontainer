@@ -15,7 +15,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
     unprivileged user namespaces enabled on the host).
 - The container's exit code is passed through.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
-  registry auth-challenge parsing and layer whiteout/path classification. They do not
+  registry auth-challenge parsing, layer whiteout/path classification and unpacking
+  in-memory layer tarballs into a temp directory. They do not
   need root, network access or namespaces, and run in CI on every push.
 
 What it does **not** do yet: no images (you supply an unpacked rootfs directory), no
@@ -48,7 +49,11 @@ image, unpack it, run it isolated with limits and networking.
     and builds the anonymous pull-token URL for a `Reference`. No HTTP client yet.
   - `layer` — classifies each layer-tarball path as extract, whiteout (`.wh.<name>`) or
     opaque directory (`.wh..wh..opq`), normalised relative to the rootfs, rejecting `..`
-    traversal. Classification only: nothing is unpacked yet.
+    traversal.
+  - `unpack` — reads an uncompressed layer tar stream (ustar, GNU long names, PAX `path`/
+    `linkpath`/`size`) onto a rootfs directory: files, dirs, symlinks, hard links and modes,
+    with whiteouts and opaque dirs applied only to lower layers. Refuses to write through a
+    symlink. Not yet: gzip, ownership, mtimes, xattrs, device nodes. Library only.
 - No crates: the few syscalls are declared in an `extern "C"` block against the libc std
   already links.
 
@@ -56,8 +61,8 @@ image, unpack it, run it isolated with limits and networking.
 
 - **M1 — run in namespaces + chroot (done)**
 - M2 — OCI image pull/unpack (registry v2 API, layer tarballs, whiteouts) (in progress:
-  image-reference parsing, Bearer-challenge/token-URL parsing and layer whiteout
-  classification done; HTTP fetch and tar unpacking next)
+  image-reference parsing, Bearer-challenge/token-URL parsing, layer whiteout
+  classification and uncompressed layer-tar unpacking done; HTTP fetch and gzip next)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)

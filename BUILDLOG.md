@@ -91,3 +91,35 @@ Still the HTTPS client (first dependency) to fetch manifest and blobs. After tha
 unpacking a gzip'd layer tar into a directory using `Entry::classify`. Opaque dirs must only
 clear *lower*-layer content, so the unpacker has to apply them before the same layer's own
 entries.
+
+## 2026-12-18 — M2: unpack layer tarballs with whiteouts
+
+**What changed**
+- New `src/unpack.rs`: `unpack(reader, rootfs)` reads an uncompressed layer tar stream with
+  std only: ustar headers (checksum verified, `prefix` field), GNU `L`/`K` long names, PAX
+  `path`/`linkpath`/`size`, and GNU base-256 sizes. It creates files, dirs, symlinks and hard
+  links with their modes, replacing what lower layers left and merging into existing dirs.
+- Every path goes through `layer::Entry::classify`. Whiteouts and opaque dirs only remove
+  lower-layer content: the unpacker tracks what this layer wrote, so the result doesn't
+  depend on where the marker sits in the tar.
+- Directory modes are applied last, so a `0555` dir can still be filled when unpacking
+  rootless. Ownership, mtimes, xattrs and device nodes are skipped for now (they need root).
+- 6 new tests build tarballs in memory and unpack into a temp dir: no root, no fixtures. Still
+  no crates.
+
+**Why this step**
+The cargo registry cache on this machine is still empty, so the HTTPS client (first crate)
+couldn't be built offline. Unpacking is the other half of M2 and needs no crates. Once the
+blob fetch lands, a gzip decoder wrapped around the HTTP body feeds straight into `unpack`.
+
+**Gotcha worth sharing**
+Rejecting `..` in tar paths is not enough. A layer can ship `evil -> /` as a symlink and then
+a file `evil/etc/cron.d/x`. That path is perfectly "relative", but the kernel follows the
+symlink and writes to the host. Lower layers can plant the link too, and `File::create` on a
+path that is already a symlink writes through it. So the unpacker `lstat`s every existing
+ancestor and refuses any symlink. It also removes the old entry before creating the new one,
+rather than opening it.
+
+**Next step**
+Fetch blobs: add the HTTPS client (first crate) plus a gzip decoder. Then `pull` = manifest
+-> layers -> `unpack` each in order into one rootfs that `rcontainer run` can use.
