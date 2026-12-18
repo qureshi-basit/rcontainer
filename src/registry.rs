@@ -67,7 +67,7 @@ impl<T: Transport> Registry<T> {
         if let Manifest::Index(_) = manifest {
             let arch = manifest::host_architecture();
             let platform = manifest
-                .select("linux", arch)
+                .select("linux", arch, manifest::host_variant())
                 .ok_or_else(|| invalid(format!("{}: no linux/{arch} image", self.reference)))?;
             let digest = platform.digest.clone();
             manifest = self.manifest(&digest)?;

@@ -34,6 +34,8 @@ pub struct IndexEntry {
     /// OCI names: `linux`, and `amd64`/`arm64`/... (empty if the entry has no platform).
     pub os: String,
     pub architecture: String,
+    /// CPU variant such as `v7` for `arm` or `v8` for `arm64`; empty if not given.
+    pub variant: String,
     pub manifest: Descriptor,
 }
 
@@ -77,6 +79,7 @@ impl Manifest {
                     Ok(IndexEntry {
                         os: field("os"),
                         architecture: field("architecture"),
+                        variant: field("variant"),
                         manifest: descriptor(m)?,
                     })
                 })
@@ -92,18 +95,57 @@ impl Manifest {
         }
     }
 
-    /// The index entry for `os`/`architecture` (OCI names); `None` for an image manifest.
+    /// The index entry for `os`/`architecture`/`variant` (OCI names, `variant` may be empty);
+    /// `None` for an image manifest.
     ///
-    /// shortcut: ignores `variant`, so on 32-bit arm the first `arm` entry wins (often v6,
-    /// which a v7 CPU also runs). Match the variant if we ever target arm.
-    pub fn select(&self, os: &str, architecture: &str) -> Option<&Descriptor> {
-        match self {
-            Manifest::Index(entries) => entries
-                .iter()
-                .find(|e| e.os == os && e.architecture == architecture)
-                .map(|e| &e.manifest),
-            Manifest::Image { .. } => None,
-        }
+    /// On 32-bit `arm` a vN CPU also runs v5..vN images, so the highest variant the host can
+    /// run wins, and an entry without a variant is the last resort. Picking the first `arm`
+    /// entry instead can hand a v6 CPU a v7 image, which dies on its first v7 instruction.
+    /// Elsewhere the variant is ignored: every arm64 CPU runs both `v8` and unmarked entries.
+    pub fn select(&self, os: &str, architecture: &str, variant: &str) -> Option<&Descriptor> {
+        let Manifest::Index(entries) = self else {
+            return None;
+        };
+        let mut candidates = entries
+            .iter()
+            .filter(|e| e.os == os && e.architecture == architecture);
+        let Some(host) = arm_level(variant).filter(|_| architecture == "arm") else {
+            return candidates.next().map(|e| &e.manifest);
+        };
+        candidates
+            .filter_map(|e| {
+                let level = if e.variant.is_empty() {
+                    0
+                } else {
+                    arm_level(&e.variant)?
+                };
+                (level <= host).then_some((level, &e.manifest))
+            })
+            // `rev` so that among equal variants the first listed entry wins.
+            .rev()
+            .max_by_key(|&(level, _)| level)
+            .map(|(_, m)| m)
+    }
+}
+
+/// `v7` -> 7. `None` for anything else, which `select` treats as incompatible.
+fn arm_level(variant: &str) -> Option<u8> {
+    variant.strip_prefix('v')?.parse().ok()
+}
+
+/// The OCI `variant` for the CPU this binary was built for. Only 32-bit arm needs one;
+/// empty elsewhere (and on an arm target too old to name, where `select` takes the first entry).
+pub fn host_variant() -> &'static str {
+    if !cfg!(target_arch = "arm") {
+        ""
+    } else if cfg!(target_feature = "v8") {
+        "v8"
+    } else if cfg!(target_feature = "v7") {
+        "v7"
+    } else if cfg!(target_feature = "v6") {
+        "v6"
+    } else {
+        ""
     }
 }
 
@@ -173,13 +215,52 @@ mod tests {
             c = digest('c'),
         );
         let m = Manifest::parse(&body).unwrap();
-        let arm = m.select("linux", "arm64").unwrap();
+        let arm = m.select("linux", "arm64", "").unwrap();
         assert_eq!(
             (arm.digest.as_str(), arm.size),
             (digest('b').as_str(), 1025)
         );
-        assert_eq!(m.select("linux", "amd64").unwrap().digest, digest('a'));
-        assert_eq!(m.select("linux", "s390x"), None);
+        assert_eq!(m.select("linux", "amd64", "").unwrap().digest, digest('a'));
+        assert_eq!(m.select("linux", "s390x", ""), None);
+    }
+
+    #[test]
+    fn arm_picks_the_highest_variant_the_cpu_runs() {
+        let entry = |c: char, variant: &str| {
+            format!(
+                r#"{{"mediaType": "{OCI_MANIFEST}", "digest": "{}", "size": 1,
+                  "platform": {{"os": "linux", "architecture": "arm", "variant": "{variant}"}}}}"#,
+                digest(c)
+            )
+        };
+        let index = |entries: &[String]| {
+            let body = format!(
+                r#"{{"schemaVersion": 2, "manifests": [{}]}}"#,
+                entries.join(",")
+            );
+            Manifest::parse(&body).unwrap()
+        };
+        let pick =
+            |m: &Manifest, variant| m.select("linux", "arm", variant).map(|d| d.digest.clone());
+
+        // Newest variant listed first, so first-match would give v7 to every arm CPU.
+        let m = index(&[entry('7', "v7"), entry('6', "v6"), entry('5', "v5")]);
+        assert_eq!(pick(&m, "v8"), Some(digest('7')));
+        assert_eq!(pick(&m, "v7"), Some(digest('7')));
+        assert_eq!(pick(&m, "v6"), Some(digest('6')), "v7 would crash a v6 CPU");
+        // Host variant unknown: keep the old first-match behaviour.
+        assert_eq!(pick(&m, ""), Some(digest('7')));
+
+        // Unmarked entries are the fallback; garbage and too-new variants are never picked.
+        let m = index(&[entry('f', "v7l?"), entry('7', "v7"), entry('0', "")]);
+        assert_eq!(pick(&m, "v6"), Some(digest('0')));
+        assert_eq!(pick(&m, "v7"), Some(digest('7')));
+        let m = index(&[entry('7', "v7")]);
+        assert_eq!(pick(&m, "v6"), None);
+
+        // Ties keep index order.
+        let m = index(&[entry('a', "v6"), entry('b', "v6")]);
+        assert_eq!(pick(&m, "v7"), Some(digest('a')));
     }
 
     #[test]
@@ -211,7 +292,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            Manifest::parse(&body).unwrap().select("linux", "amd64"),
+            Manifest::parse(&body).unwrap().select("linux", "amd64", ""),
             None
         );
     }
@@ -267,5 +348,8 @@ mod tests {
     fn host_architecture_uses_oci_names() {
         let arch = host_architecture();
         assert!(!["x86_64", "aarch64"].contains(&arch), "{arch}");
+        if arch != "arm" {
+            assert_eq!(host_variant(), "");
+        }
     }
 }
