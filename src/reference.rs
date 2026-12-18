@@ -140,7 +140,7 @@ fn validate_tag(tag: &str) -> Result<(), String> {
 }
 
 /// shortcut: only sha256/sha512, the algorithms OCI registries actually serve.
-fn validate_digest(digest: &str) -> Result<(), String> {
+pub(crate) fn validate_digest(digest: &str) -> Result<(), String> {
     let (hex, len) = match digest.split_once(':') {
         Some(("sha256", hex)) => (hex, 64),
         Some(("sha512", hex)) => (hex, 128),

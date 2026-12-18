@@ -3,6 +3,8 @@
 
 pub mod auth;
 pub mod gzip;
+pub mod json;
 pub mod layer;
+pub mod manifest;
 pub mod reference;
 pub mod unpack;

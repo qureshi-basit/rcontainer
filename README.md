@@ -15,7 +15,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
     unprivileged user namespaces enabled on the host).
 - The container's exit code is passed through.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
-  registry auth-challenge parsing, layer whiteout/path classification, gzip/DEFLATE
+  registry auth-challenge parsing, JSON and image index/manifest parsing, layer
+  whiteout/path classification, gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
   layer tarballs into a temp directory. They do not
   need root, network access or namespaces, and run in CI on every push.
@@ -58,6 +59,9 @@ image, unpack it, run it isolated with limits and networking.
   - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
     `unpack`. Buffers the whole layer in memory for now.
+  - `json` — a strict std-only JSON reader (`Value` tree, exact integer sizes, nesting limit).
+  - `manifest` — parses an OCI/Docker v2 image index (pick an `os`/`architecture`) or image
+    manifest (config + ordered layer descriptors), validating every digest. Library only.
 - No crates: the few syscalls are declared in an `extern "C"` block against the libc std
   already links.
 
@@ -66,8 +70,8 @@ image, unpack it, run it isolated with limits and networking.
 - **M1 — run in namespaces + chroot (done)**
 - M2 — OCI image pull/unpack (registry v2 API, layer tarballs, whiteouts) (in progress:
   image-reference parsing, Bearer-challenge/token-URL parsing, layer whiteout
-  classification, layer-tar unpacking and gzip decoding done; manifest parsing and HTTP
-  fetch next)
+  classification, layer-tar unpacking, gzip decoding and index/manifest parsing done;
+  HTTP fetch and `pull` next)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)
