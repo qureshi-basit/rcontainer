@@ -78,7 +78,9 @@ image, unpack it, run it isolated with limits and networking.
      mount `proc`. The child is PID 1 of the new PID namespace.
 - `src/lib.rs` — pure, root-free logic, unit-tested on its own:
   - `reference` — parses Docker-style image references (`alpine` ->
-    `docker.io/library/alpine:latest`; `localhost:5000/app@sha256:...`).
+    `docker.io/library/alpine:latest`; `localhost:5000/app@sha256:...`), checking names
+    against the distribution grammar: `host[:port]` registries, `.`/`_`/`__`/dash-run
+    separators in repository components, and a 255-byte name limit.
   - `auth` — finds the `Bearer realm=...,service=...` challenge in a registry's
     `WWW-Authenticate` header(s), skipping other schemes such as `Basic`, and builds the
     anonymous pull-token URL for a `Reference`.
@@ -148,7 +150,8 @@ image, unpack it, run it isolated with limits and networking.
   layer to a staging file instead of memory, and picking the right `arm/v5|v6|v7` image
   for a 32-bit arm host (unit-tested only; no arm hardware here), and finding the Bearer
   challenge when a registry sends several (`Basic` and `Bearer`), and capping every response
-  body before it is buffered (blobs at their descriptor size) done; the opt-in live Docker Hub
+  body before it is buffered (blobs at their descriptor size), and checking image names
+  against the distribution grammar (registry host, repository separators, length) done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)
