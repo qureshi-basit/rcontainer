@@ -260,3 +260,36 @@ The registry fetch flow on top of `http::get`: `GET` the manifest with `manifest
 401, parse `WWW-Authenticate` with `BearerChallenge`, fetch `token_url`, read `token` from the
 JSON and retry with `Authorization: Bearer`. Test it with a loopback fake registry. Then
 `pull`, and TLS as the first crate once one can be built.
+
+## 2026-12-18 — M2: registry fetch flow (token, index, verified blobs)
+
+**What changed**
+- New `src/registry.rs`: `Registry::resolve` fetches the manifest for a reference, does the
+  anonymous token dance on the first 401 (`BearerChallenge` -> `token_url` -> `token` or
+  `access_token`), picks `linux/<host arch>` from an index, fetches that manifest by digest
+  and checks the body hashes to it. `Registry::blob` downloads a config or layer and checks
+  its size and SHA-256.
+- Redirects are followed (at most 5, relative or absolute `Location`, never https -> http).
+  The bearer token only goes to the registry's own scheme/host/port.
+- The transport is any `FnMut(&Url, headers) -> io::Result<Response>` (`http::get` by
+  default), so 4 new tests drive the whole flow against a scripted fake registry: a Docker
+  Hub-shaped 401 -> token -> index -> manifest -> 307 to a CDN -> blob, plus tampered blobs
+  and manifests, a 404, a 401 that persists after the token, a downgrade redirect and a
+  redirect loop. 52 tests in total, still no crates.
+
+**Why this step**
+It ties the six earlier pieces (reference, auth, http, json, manifest, digest) into the
+sequence `pull` needs, and it's the last M2 piece that doesn't touch the filesystem or the
+CLI. Because the transport is a parameter, the logic is tested now, before TLS exists.
+
+**Gotcha worth sharing**
+Blob downloads redirect. Docker Hub answers `GET /v2/<repo>/blobs/<digest>` with a 307 to a
+signed CDN/S3 URL. If you forward your `Authorization: Bearer` header there, S3 rejects the
+request (the URL signature is already the auth), and you've also handed your registry token
+to another host. So the token is attached per hop, only while the hop's scheme, host and
+port match the registry's, not once per logical request.
+
+**Next step**
+`rcontainer pull <image> <dir>`: `resolve`, then `blob` + `gunzip` + `unpack` each layer in
+order into the directory, so `run` can use the result. That works against a local
+`registry:2` over plain HTTP; Docker Hub needs the TLS transport after it.

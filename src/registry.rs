@@ -1,0 +1,388 @@
+//! Registry v2 fetch flow (M2): tag -> (index ->) image manifest -> verified blobs.
+//!
+//! Requests go through a transport function (`http::get` by default), so the whole flow,
+//! including the anonymous token dance and blob redirects, is tested without a network.
+
+use std::io;
+use std::net::Ipv4Addr;
+
+use crate::auth::BearerChallenge;
+use crate::digest;
+use crate::http::{self, Response, Url};
+use crate::json::Value;
+use crate::manifest::{self, Descriptor, Manifest};
+use crate::reference::Reference;
+
+/// Sends one `GET` with the given headers and returns the whole response.
+pub trait Transport: FnMut(&Url, &[(&str, &str)]) -> io::Result<Response> {}
+impl<F: FnMut(&Url, &[(&str, &str)]) -> io::Result<Response>> Transport for F {}
+
+/// The real transport, `http::get`.
+pub type HttpGet = fn(&Url, &[(&str, &str)]) -> io::Result<Response>;
+
+/// Blob `GET`s usually redirect once to a CDN; more than this is a loop.
+const MAX_REDIRECTS: usize = 5;
+
+/// A pull session for one image reference. Holds the bearer token once it has one.
+pub struct Registry<T> {
+    reference: Reference,
+    /// `scheme://host[:port]` of the v2 API.
+    base: String,
+    transport: T,
+    token: Option<String>,
+}
+
+impl Registry<HttpGet> {
+    /// A session that talks to the real registry with `http::get`.
+    pub fn new(reference: Reference) -> Self {
+        Self::with_transport(reference, http::get)
+    }
+}
+
+impl<T: Transport> Registry<T> {
+    pub fn with_transport(reference: Reference, transport: T) -> Self {
+        let host = reference.api_host();
+        // Docker's rule: only loopback registries are spoken to over plain HTTP by default.
+        let name = host.split(':').next().unwrap_or_default();
+        let loopback =
+            name == "localhost" || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+        let scheme = if loopback { "http" } else { "https" };
+        Registry {
+            base: format!("{scheme}://{host}"),
+            reference,
+            transport,
+            token: None,
+        }
+    }
+
+    /// Resolves the reference to its config descriptor and its layers (bottom first) for
+    /// `linux` on this CPU, going through the index when the tag points at one.
+    pub fn resolve(&mut self) -> io::Result<(Descriptor, Vec<Descriptor>)> {
+        let tag_or_digest = self.reference.manifest_reference().to_string();
+        let mut manifest = self.manifest(&tag_or_digest)?;
+        if let Manifest::Index(_) = manifest {
+            let arch = manifest::host_architecture();
+            let platform = manifest
+                .select("linux", arch)
+                .ok_or_else(|| invalid(format!("{}: no linux/{arch} image", self.reference)))?;
+            let digest = platform.digest.clone();
+            manifest = self.manifest(&digest)?;
+        }
+        match manifest {
+            Manifest::Image { config, layers } => Ok((config, layers)),
+            Manifest::Index(_) => Err(invalid("index points at another index".into())),
+        }
+    }
+
+    /// Downloads a blob (config or layer) and checks its size and digest.
+    pub fn blob(&mut self, d: &Descriptor) -> io::Result<Vec<u8>> {
+        let path = format!("/v2/{}/blobs/{}", self.reference.repository, d.digest);
+        let body = self.get(&path, "*/*")?.body;
+        if body.len() as u64 != d.size {
+            return Err(invalid(format!(
+                "blob {}: got {} bytes, descriptor says {}",
+                d.digest,
+                body.len(),
+                d.size
+            )));
+        }
+        digest::verify(&d.digest, &body).map_err(invalid)?;
+        Ok(body)
+    }
+
+    /// Fetches and parses a manifest by tag or digest; a digest is checked against the body.
+    fn manifest(&mut self, tag_or_digest: &str) -> io::Result<Manifest> {
+        let path = format!(
+            "/v2/{}/manifests/{tag_or_digest}",
+            self.reference.repository
+        );
+        let body = self.get(&path, manifest::ACCEPT)?.body;
+        // Tags can't contain ':', digests always do.
+        if tag_or_digest.contains(':') {
+            digest::verify(tag_or_digest, &body).map_err(invalid)?;
+        }
+        let body =
+            std::str::from_utf8(&body).map_err(|_| invalid("manifest is not UTF-8".into()))?;
+        Manifest::parse(body).map_err(invalid)
+    }
+
+    /// `GET`s an API path. On the first 401, fetches an anonymous pull token and retries.
+    fn get(&mut self, path: &str, accept: &str) -> io::Result<Response> {
+        let url = format!("{}{path}", self.base);
+        let mut resp = self.send(&url, accept)?;
+        if resp.status == 401 && self.token.is_none() {
+            let challenge = resp
+                .header("WWW-Authenticate")
+                .ok_or_else(|| invalid(format!("GET {url}: 401 without WWW-Authenticate")))?;
+            let challenge = BearerChallenge::parse(challenge).map_err(invalid)?;
+            self.token = Some(self.fetch_token(&challenge)?);
+            resp = self.send(&url, accept)?;
+        }
+        if resp.status != 200 {
+            return Err(io::Error::other(format!("GET {url}: HTTP {}", resp.status)));
+        }
+        Ok(resp)
+    }
+
+    fn fetch_token(&mut self, challenge: &BearerChallenge) -> io::Result<String> {
+        let url = challenge.token_url(&self.reference);
+        let resp = self.send(&url, "application/json")?;
+        if resp.status != 200 {
+            return Err(io::Error::other(format!(
+                "token {url}: HTTP {}",
+                resp.status
+            )));
+        }
+        let doc = std::str::from_utf8(&resp.body)
+            .map_err(|_| invalid("token response is not UTF-8".into()))
+            .and_then(|s| Value::parse(s).map_err(invalid))?;
+        // Docker's token spec allows either name.
+        ["token", "access_token"]
+            .iter()
+            .find_map(|k| doc.get(k).and_then(Value::as_str))
+            .map(str::to_string)
+            .ok_or_else(|| invalid("token response has no token".into()))
+    }
+
+    /// One request, following redirects. The token is only sent to the API host itself: a
+    /// CDN that a blob redirects to must not see it (S3 even rejects the extra header).
+    fn send(&mut self, url: &str, accept: &str) -> io::Result<Response> {
+        let mut url = Url::parse(url).map_err(invalid)?;
+        let origin = (url.https, url.host.clone(), url.port);
+        for _ in 0..=MAX_REDIRECTS {
+            let same_origin = (url.https, &url.host, url.port) == (origin.0, &origin.1, origin.2);
+            let auth = match &self.token {
+                Some(t) if same_origin => Some(format!("Bearer {t}")),
+                _ => None,
+            };
+            let mut headers = vec![("Accept", accept)];
+            if let Some(auth) = &auth {
+                headers.push(("Authorization", auth));
+            }
+            let resp = (self.transport)(&url, &headers)?;
+            if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(resp);
+            }
+            let location = resp
+                .header("Location")
+                .ok_or_else(|| invalid(format!("HTTP {} without Location", resp.status)))?;
+            let next = if location.starts_with('/') {
+                let scheme = if url.https { "https" } else { "http" };
+                Url::parse(&format!("{scheme}://{}:{}{location}", url.host, url.port))
+            } else {
+                Url::parse(location)
+            }
+            .map_err(invalid)?;
+            if url.https && !next.https {
+                return Err(invalid(format!(
+                    "refusing https -> http redirect to {location}"
+                )));
+            }
+            url = next;
+        }
+        Err(invalid(format!("more than {MAX_REDIRECTS} redirects")))
+    }
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// (url, Authorization header) of every request the fake transport saw.
+    type Log = Rc<RefCell<Vec<(String, Option<String>)>>>;
+
+    fn resp(status: u16, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
+        Ok(Response {
+            status,
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: body.to_vec(),
+        })
+    }
+
+    fn url_string(u: &Url) -> String {
+        let scheme = if u.https { "https" } else { "http" };
+        format!("{scheme}://{}:{}{}", u.host, u.port, u.target)
+    }
+
+    /// A registry whose routes answer from `route(url, authorization)`, logging each request.
+    fn fake(
+        reference: &str,
+        log: &Log,
+        route: impl Fn(&str, Option<&str>) -> io::Result<Response>,
+    ) -> Registry<impl Transport> {
+        let seen = log.clone();
+        let transport = move |url: &Url, headers: &[(&str, &str)]| {
+            let auth = headers
+                .iter()
+                .find(|(n, _)| *n == "Authorization")
+                .map(|(_, v)| v.to_string());
+            let url = url_string(url);
+            let r = route(&url, auth.as_deref());
+            seen.borrow_mut().push((url, auth));
+            r
+        };
+        let reference = Reference::parse(reference).unwrap();
+        Registry::with_transport(reference, transport)
+    }
+
+    fn descriptor_json(media_type: &str, body: &[u8]) -> String {
+        format!(
+            r#"{{"mediaType": "{media_type}", "digest": "{}", "size": {}}}"#,
+            digest::sha256_digest(body),
+            body.len()
+        )
+    }
+
+    #[test]
+    fn picks_scheme_from_host() {
+        let base = |r: &str| Registry::new(Reference::parse(r).unwrap()).base;
+        assert_eq!(base("alpine"), "https://registry-1.docker.io");
+        assert_eq!(base("localhost:5000/app"), "http://localhost:5000");
+        assert_eq!(base("127.0.0.1:5000/app"), "http://127.0.0.1:5000");
+        assert_eq!(base("ghcr.io/o/app"), "https://ghcr.io");
+        assert_eq!(base("localhost.evil.com/app"), "https://localhost.evil.com");
+    }
+
+    #[test]
+    fn anonymous_pull_through_index_token_and_cdn_redirect() {
+        let layer = b"pretend this is a tar.gz layer".to_vec();
+        let config = br#"{"architecture":"amd64"}"#.to_vec();
+        let image = format!(
+            r#"{{"schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {},
+                "layers": [{}]}}"#,
+            descriptor_json("application/vnd.oci.image.config.v1+json", &config),
+            descriptor_json("application/vnd.oci.image.layer.v1.tar+gzip", &layer),
+        );
+        let index = format!(
+            r#"{{"schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [{{"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                  "digest": "{}", "size": {},
+                  "platform": {{"os": "linux", "architecture": "{}"}}}}]}}"#,
+            digest::sha256_digest(image.as_bytes()),
+            image.len(),
+            manifest::host_architecture(),
+        );
+        let image_digest = digest::sha256_digest(image.as_bytes());
+        let layer_digest = digest::sha256_digest(&layer);
+
+        let api = "https://registry-1.docker.io:443/v2/library/alpine";
+        let log = Log::default();
+        let mut reg = fake("alpine:3.21", &log, |url, auth| {
+            let authed = auth == Some("Bearer t0k");
+            if url.starts_with("https://auth.docker.io:443/token?") {
+                return resp(200, &[], br#"{"token": "t0k", "expires_in": 300}"#);
+            }
+            if url.starts_with(api) && !authed {
+                let challenge =
+                    r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io""#;
+                return resp(401, &[("WWW-Authenticate", challenge)], b"");
+            }
+            if url == format!("{api}/manifests/3.21") {
+                resp(200, &[], index.as_bytes())
+            } else if url == format!("{api}/manifests/{image_digest}") {
+                resp(200, &[], image.as_bytes())
+            } else if url == format!("{api}/blobs/{layer_digest}") {
+                resp(307, &[("Location", "https://cdn.example/blob?sig=1")], b"")
+            } else if url == "https://cdn.example:443/blob?sig=1" {
+                resp(200, &[], &layer)
+            } else {
+                resp(404, &[], b"")
+            }
+        });
+
+        let (config_desc, layers) = reg.resolve().unwrap();
+        assert_eq!(config_desc.size, config.len() as u64);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(reg.blob(&layers[0]).unwrap(), layer);
+
+        let log = log.borrow();
+        let urls: Vec<_> = log.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                &format!("{api}/manifests/3.21") as &str,
+                "https://auth.docker.io:443/token?service=registry.docker.io&scope=repository%3Alibrary%2Falpine%3Apull",
+                &format!("{api}/manifests/3.21"),
+                &format!("{api}/manifests/{image_digest}"),
+                &format!("{api}/blobs/{layer_digest}"),
+                "https://cdn.example:443/blob?sig=1",
+            ]
+        );
+        // The token goes to the registry, never to the token server or the CDN.
+        let auths: Vec<_> = log.iter().map(|(_, a)| a.is_some()).collect();
+        assert_eq!(auths, [false, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn rejects_tampered_content() {
+        let good = b"layer".to_vec();
+        let desc = Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            digest: digest::sha256_digest(&good),
+            size: good.len() as u64,
+        };
+        let pinned = format!("localhost:5000/app@{}", desc.digest);
+        // No auth on a local registry: every path answers 200 with the wrong bytes.
+        let mut reg = fake(&pinned, &Log::default(), |_, _| resp(200, &[], b"LAYER"));
+        assert_eq!(
+            reg.blob(&desc).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // A manifest fetched by digest must hash to that digest.
+        assert!(reg.resolve().unwrap_err().to_string().contains("digest"));
+    }
+
+    #[test]
+    fn surfaces_http_errors_and_bad_redirects() {
+        let mut reg = fake("localhost:5000/app:1", &Log::default(), |_, _| {
+            resp(404, &[], b"")
+        });
+        assert!(reg.resolve().unwrap_err().to_string().contains("HTTP 404"));
+
+        // Still 401 after a token: give up instead of looping.
+        let log = Log::default();
+        let mut reg = fake("ghcr.io/o/app", &log, |url, _| {
+            if url.starts_with("https://ghcr.io:443/token") {
+                return resp(200, &[], br#"{"access_token": "x"}"#);
+            }
+            resp(
+                401,
+                &[(
+                    "WWW-Authenticate",
+                    r#"Bearer realm="https://ghcr.io/token""#,
+                )],
+                b"",
+            )
+        });
+        assert!(reg.resolve().unwrap_err().to_string().contains("HTTP 401"));
+        assert_eq!(log.borrow().len(), 3);
+
+        let mut reg = fake("ghcr.io/o/app", &Log::default(), |_, _| {
+            resp(302, &[("Location", "http://plain.example/x")], b"")
+        });
+        assert!(reg
+            .resolve()
+            .unwrap_err()
+            .to_string()
+            .contains("https -> http"));
+
+        let log = Log::default();
+        let mut reg = fake("localhost:5000/app", &log, |_, _| {
+            resp(302, &[("Location", "/again")], b"")
+        });
+        assert!(reg.resolve().unwrap_err().to_string().contains("redirects"));
+        assert_eq!(log.borrow().len(), MAX_REDIRECTS + 1);
+    }
+}
