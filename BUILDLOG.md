@@ -1301,3 +1301,40 @@ nothing.
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`). Smaller M2 leftover:
 exchanging `identitytoken`s for registry tokens.
+
+## 2026-12-18 — M2: trade OAuth identity tokens for pull tokens
+
+**What changed**
+- `auth::Login` (`Basic(base64)` | `IdentityToken(refresh)`) replaces the bare base64
+  string. `docker_config_auth` now reads `auths.<host>.identitytoken` (preferred over `auth`,
+  as Docker does), and a credential helper answering with user `<token>` yields an identity
+  token instead of being dropped.
+- `BearerChallenge::refresh_form` builds the OAuth2 body
+  (`grant_type=refresh_token&client_id=rcontainer&refresh_token=...&service=...&scope=...`);
+  `Registry::fetch_token` `POST`s it to the realm and reads `access_token` back.
+- The HTTP client and the `Transport` trait take an optional body (`Some` = `POST` with
+  `Content-Length`). The token `POST` is never redirected, is refused over plain http to a
+  non-loopback realm, and an identity token is never sent to a `Basic`-only registry.
+- Tests: request writing for `POST`, config/helper parsing of identity tokens, the form
+  encoding, and a fake ACR-style registry covering the exchange, the plain-http refusal and
+  a realm that tries to redirect the `POST` elsewhere. Still no new crates.
+
+**Why this step**
+It was the last login path listed as missing in M2. Azure's `az acr login` and Docker
+Desktop's helpers can save identity tokens instead of passwords, and until now those users
+silently pulled anonymously and hit a 401 on private images.
+
+**Gotcha worth sharing**
+An identity token is not a password, and the two protocols look nothing alike. A password
+goes to the token endpoint as `GET ?scope=...` with `Authorization: Basic`. A refresh token
+goes as a `POST` with a urlencoded form body and *no* `Authorization` header, and the reply
+calls the result `access_token`, not `token`. Docker marks the case in an odd way: a
+credential helper returns the literal username `<token>`, and the `Secret` is the refresh
+token. Also, a `POST` carrying a long-lived secret must not follow redirects the way blob
+`GET`s do: a 307 keeps the method and body, so following it would forward the token to
+whatever host the `Location` names.
+
+**Next step**
+M2's only open item is seeing a green CI run on `main` (the live Docker Hub tests run
+there). After that, M3: cgroups v2 limits, starting with a pure parser/writer for
+`memory.max`, `cpu.max` and `pids.max` values.

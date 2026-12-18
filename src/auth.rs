@@ -7,27 +7,43 @@
 use crate::json::Value;
 use crate::reference::{Reference, DEFAULT_REGISTRY};
 
-/// The credentials `docker login` saved for `registry` in Docker's `config.json`: the base64
-/// `user:password` from `auths.<registry>.auth`, which is already what follows
-/// `Authorization: Basic `. `None` when the file has no entry for it.
+/// A saved registry login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Login {
+    /// Base64 `user:password`, ready to follow `Authorization: Basic `.
+    Basic(String),
+    /// An OAuth2 refresh token (`identitytoken` in `config.json`, or a credential helper's
+    /// `<token>` user). It is only good at a `Bearer` realm, traded for an access token there
+    /// (see [`BearerChallenge::refresh_form`]).
+    IdentityToken(String),
+}
+
+/// The login `docker login` saved for `registry` in Docker's `config.json`: its
+/// `auths.<registry>.identitytoken` if set (Docker prefers it, as we do), else the base64
+/// `user:password` from `auths.<registry>.auth`. `None` when the file has no entry for it.
 ///
 /// Keys may be URLs (`https://index.docker.io/v1/` is Docker Hub's); like Docker, only their
 /// host part is compared.
 ///
 /// Logins kept in a credential helper are read by [`docker_credential_helper`] and
 /// [`credential_helper_get`]; this only reads inline entries.
-///
-/// shortcut: an `identitytoken` (OAuth refresh) entry pulls anonymously. Exchange it at the
-/// token endpoint if users need those.
-pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<String>, String> {
+pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<Login>, String> {
     let doc = Value::parse(config)?;
     let Some(Value::Object(auths)) = doc.get("auths") else {
         return Ok(None);
     };
     for (key, entry) in auths {
+        if config_host(key) != registry {
+            continue;
+        }
+        let field = |k| entry.get(k).and_then(Value::as_str).unwrap_or("");
+        let token = field("identitytoken");
+        if !token.is_empty() {
+            return Ok(Some(Login::IdentityToken(token.to_string())));
+        }
         // A login kept in a credential helper leaves an empty `auth` behind.
-        let auth = entry.get("auth").and_then(Value::as_str).unwrap_or("");
-        if config_host(key) != registry || auth.is_empty() {
+        let auth = field("auth");
+        if auth.is_empty() {
             continue;
         }
         // It goes into a header verbatim, so it must be plain base64.
@@ -37,7 +53,7 @@ pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<String>
         {
             return Err(format!("auths.{key}.auth is not base64"));
         }
-        return Ok(Some(auth.to_string()));
+        return Ok(Some(Login::Basic(auth.to_string())));
     }
     Ok(None)
 }
@@ -96,13 +112,13 @@ pub fn helper_server_url(registry: &str) -> &str {
 }
 
 /// Runs `<program> get` with `server_url` on stdin (the docker-credential-helpers protocol)
-/// and returns the login as base64 `user:secret`, ready for `Authorization: Basic `.
-/// `Ok(None)` when the helper has no login for it. A missing program is an
-/// `io::ErrorKind::NotFound` error, so callers can fall back to pulling anonymously.
+/// and returns the login it holds. `Ok(None)` when the helper has no login for it. A missing
+/// program is an `io::ErrorKind::NotFound` error, so callers can fall back to pulling
+/// anonymously.
 pub fn credential_helper_get(
     program: &std::ffi::OsStr,
     server_url: &str,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<Option<Login>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -135,11 +151,10 @@ pub fn credential_helper_get(
     helper_output_auth(&stdout).map_err(|e| std::io::Error::other(format!("{name} get: {e}")))
 }
 
-/// Turns a helper's `{"Username": ..., "Secret": ...}` reply into base64 `user:secret`.
-///
-/// shortcut: a `<token>` username means `Secret` is an OAuth identity token, which needs a
-/// token-endpoint exchange we don't do yet; those pull anonymously.
-fn helper_output_auth(output: &str) -> Result<Option<String>, String> {
+/// Turns a helper's `{"Username": ..., "Secret": ...}` reply into a login: base64
+/// `user:secret`, or, when the username is Docker's `<token>` marker, `Secret` as an identity
+/// token.
+fn helper_output_auth(output: &str) -> Result<Option<Login>, String> {
     let doc = Value::parse(output.trim())?;
     let field = |k| {
         doc.get(k)
@@ -147,10 +162,11 @@ fn helper_output_auth(output: &str) -> Result<Option<String>, String> {
             .ok_or(format!("no {k} string in the reply"))
     };
     let (user, secret) = (field("Username")?, field("Secret")?);
-    if user == "<token>" || secret.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(base64(format!("{user}:{secret}").as_bytes())))
+    Ok(match (user, secret) {
+        (_, "") => None,
+        ("<token>", token) => Some(Login::IdentityToken(token.to_string())),
+        _ => Some(Login::Basic(base64(format!("{user}:{secret}").as_bytes()))),
+    })
 }
 
 /// Standard, padded base64 (RFC 4648 §4).
@@ -257,14 +273,31 @@ impl BearerChallenge {
 
     /// URL that returns an anonymous token allowed to pull `reference`'s repository.
     pub fn token_url(&self, reference: &Reference) -> String {
-        let scope = format!("repository:{}:pull", reference.repository);
-        let mut query = Vec::new();
-        if let Some(service) = &self.service {
-            query.push(format!("service={}", encode(service)));
-        }
-        query.push(format!("scope={}", encode(&scope)));
         let sep = if self.realm.contains('?') { '&' } else { '?' };
-        format!("{}{sep}{}", self.realm, query.join("&"))
+        format!("{}{sep}{}", self.realm, self.scope_params(reference))
+    }
+
+    /// The `application/x-www-form-urlencoded` body to `POST` to the realm to trade an
+    /// identity (refresh) token for an access token that can pull `reference`'s repository:
+    /// Docker's OAuth2 token flow, `grant_type=refresh_token`. The reply's `access_token` is
+    /// the bearer token.
+    pub fn refresh_form(&self, reference: &Reference, refresh_token: &str) -> String {
+        format!(
+            "grant_type=refresh_token&client_id=rcontainer&refresh_token={}&{}",
+            encode(refresh_token),
+            self.scope_params(reference)
+        )
+    }
+
+    /// `[service=...&]scope=repository:<repo>:pull`, percent-encoded.
+    fn scope_params(&self, reference: &Reference) -> String {
+        let scope = format!("repository:{}:pull", reference.repository);
+        let mut params = Vec::new();
+        if let Some(service) = &self.service {
+            params.push(format!("service={}", encode(service)));
+        }
+        params.push(format!("scope={}", encode(&scope)));
+        params.join("&")
     }
 }
 
@@ -347,6 +380,22 @@ mod tests {
     }
 
     #[test]
+    fn refresh_form_trades_an_identity_token() {
+        let c = parse(
+            r#"Bearer realm="https://myacr.azurecr.io/oauth2/token",service="myacr.azurecr.io""#,
+        );
+        let form = c.refresh_form(
+            &Reference::parse("myacr.azurecr.io/team/app").unwrap(),
+            "a+b/c=",
+        );
+        assert_eq!(
+            form,
+            "grant_type=refresh_token&client_id=rcontainer&refresh_token=a%2Bb%2Fc%3D\
+             &service=myacr.azurecr.io&scope=repository%3Ateam%2Fapp%3Apull"
+        );
+    }
+
+    #[test]
     fn quoted_commas_escapes_and_case() {
         // A comma inside quotes must not end the value; names and scheme are case-insensitive.
         let c = parse(
@@ -391,14 +440,21 @@ mod tests {
                 "https://index.docker.io/v1/": {"auth": "aHViOnB3"},
                 "ghcr.io": {"auth": "Z2g6cHc="},
                 "localhost:5000": {"auth": "bG9jYWw6cHc="},
-                "quay.io": {"auth": ""}
+                "quay.io": {"auth": ""},
+                "myacr.azurecr.io": {"auth": "MDAwOg==", "identitytoken": "refresh"}
             },
             "credsStore": "desktop"
         }"#;
         let auth = |r: &str| docker_config_auth(config, r).unwrap();
-        assert_eq!(auth(DEFAULT_REGISTRY).as_deref(), Some("aHViOnB3"));
-        assert_eq!(auth("ghcr.io").as_deref(), Some("Z2g6cHc="));
-        assert_eq!(auth("localhost:5000").as_deref(), Some("bG9jYWw6cHc="));
+        let basic = |s: &str| Some(Login::Basic(s.into()));
+        assert_eq!(auth(DEFAULT_REGISTRY), basic("aHViOnB3"));
+        assert_eq!(auth("ghcr.io"), basic("Z2g6cHc="));
+        assert_eq!(auth("localhost:5000"), basic("bG9jYWw6cHc="));
+        // An identity token wins over the `auth` beside it, as in Docker.
+        assert_eq!(
+            auth("myacr.azurecr.io"),
+            Some(Login::IdentityToken("refresh".into()))
+        );
         // Helper-kept login, unknown host, a host that only starts the same.
         assert_eq!(auth("quay.io"), None);
         assert_eq!(auth("gcr.io"), None);
@@ -479,7 +535,7 @@ mod tests {
 read url; printf '{"ServerURL":"%s","Username":"%s","Secret":"pw"}' "$url" "$url""#,
         );
         let got = credential_helper_get(ok.as_os_str(), "ghcr.io").unwrap();
-        assert_eq!(got, Some(base64(b"ghcr.io:pw")));
+        assert_eq!(got, Some(Login::Basic(base64(b"ghcr.io:pw"))));
 
         let missing = script(
             "missing",
@@ -493,7 +549,10 @@ read url; printf '{"ServerURL":"%s","Username":"%s","Secret":"pw"}' "$url" "$url
             "token",
             r#"echo '{"ServerURL":"x","Username":"<token>","Secret":"refresh"}'"#,
         );
-        assert_eq!(credential_helper_get(token.as_os_str(), "x").unwrap(), None);
+        assert_eq!(
+            credential_helper_get(token.as_os_str(), "x").unwrap(),
+            Some(Login::IdentityToken("refresh".into()))
+        );
 
         let broken = script("broken", "echo 'keychain locked'; exit 1");
         let err = credential_helper_get(broken.as_os_str(), "x").unwrap_err();

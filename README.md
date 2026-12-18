@@ -36,9 +36,12 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   sent over plain HTTP, except to a loopback host. Logins kept in a credential helper
   (`credHelpers.<host>`, else `credsStore`) are read by running
   `docker-credential-<name> get`; if that program isn't installed, `pull` warns and stays
-  anonymous. OAuth identity tokens aren't exchanged yet, so those pulls stay anonymous too.
+  anonymous. An OAuth identity token (`auths.<host>.identitytoken`, or a helper answering
+  with user `<token>`, as Azure's `az acr login` saves) is traded for a pull token by
+  `POST`ing it to the registry's token endpoint (`grant_type=refresh_token`); it is only
+  sent over HTTPS (or to a loopback host), and that `POST` is never redirected.
   Tested against a fake registry and fake helper scripts only, not a real private
-  repository, a real htpasswd `registry:2` or a real helper.
+  repository, a real htpasswd `registry:2`, a real helper or a real OAuth token endpoint.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, Docker credential-helper lookup (fake helper scripts), JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 and SHA-512 blob digests (FIPS 180-4 vectors, and
@@ -46,7 +49,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP (IPv4 and
   `[::1]`) and HTTPS servers, refusing untrusted or misnamed certificates, giving up on a hung name
   lookup, and connecting past a blackholed address without waiting out its timeout), the
-  registry pull flow against a scripted fake registry (token, logged-in token, `Basic`-only login, expired-token refresh, index, redirects, and a
+  registry pull flow against a scripted fake registry (token, logged-in token, `Basic`-only login, identity-token exchange, expired-token refresh, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`, and a ~300 KB stream of
@@ -61,8 +64,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   alongside `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`; any of
   them failing fails the build.
 
-What it does **not** do yet: no use of the image config by `run`, no OAuth identity-token
-logins, no cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
+What it does **not** do yet: no use of the image config by `run`, no cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
 networking namespace, no `pivot_root` (chroot only, so not a hard security boundary),
 no OCI spec. Linux only.
 
@@ -97,7 +99,8 @@ image, unpack it, run it isolated with limits and networking.
     separators in repository components, and a 255-byte name limit.
   - `auth` — reads a registry's `WWW-Authenticate` header(s) into a `Challenge`: the
     `Bearer realm=...,service=...` one if present, else `Basic`. It also builds the
-    pull-token URL for a `Reference`; `docker_config_auth` reads the base64 login that
+    pull-token URL for a `Reference`, or the OAuth2 refresh-token form to `POST` there;
+    `docker_config_auth` reads the `Login` (base64 password or identity token) that
     `docker login` saved for a registry in Docker's `config.json`, and
     `docker_credential_helper`/`credential_helper_get` ask the credential helper it names.
   - `layer` — classifies each layer-tarball path as extract, whiteout (`.wh.<name>`) or
@@ -127,7 +130,7 @@ image, unpack it, run it isolated with limits and networking.
     `io::Write`, so a blob can be hashed as it streams; `verify(digest, bytes)` checks a
     downloaded blob against its descriptor's digest.
   - `http` — std-only HTTP/1.1 client: `Url` parsing (bracketed IPv6 hosts included), `GET`
-    requests (CR/LF in header values
+    and body-carrying `POST` requests (CR/LF in header values
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
     on the header section. Bodies are capped too, before they are buffered: a 2xx body by the
     caller's limit (a blob's descriptor `size`, 4 MiB for manifests and tokens), any other
@@ -183,7 +186,8 @@ image, unpack it, run it isolated with limits and networking.
   pulling from bracketed IPv6 registry hosts (`[::1]:5000/app`, plain HTTP on loopback),
   and pulling private images with `docker login`'s saved credentials, including from
   registries that only ask for HTTP `Basic` (both fake-registry tested), and reading logins
-  from Docker credential helpers (tested with fake helper scripts), done;
+  from Docker credential helpers (tested with fake helper scripts), and trading OAuth
+  identity tokens for pull tokens (fake-registry tested), done;
   the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
