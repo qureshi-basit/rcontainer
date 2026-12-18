@@ -570,3 +570,40 @@ catches it by swapping the two lines: the mode came back 0o755, not 0o4755.
 Read the CI result of the live Docker Hub pull. If it passed, mark M2 done. If not, fix what
 its error names. The remaining unpacker gaps (xattrs such as `security.capability`, device
 nodes) only matter once unpacking runs as root.
+
+## 2026-12-18 — M2: restore xattrs when unpacking layers
+
+**What changed**
+- `unpack` reads PAX `SCHILY.xattr.<name>` records (what Go's `archive/tar`, and so Docker,
+  writes) as raw bytes, and sets them on files, dirs and symlinks with `lsetxattr`, declared
+  in a small `extern "C"` block like `utimensat`. Hard links share their target's inode, so
+  they need nothing.
+- Xattrs go on after the chown and before the chmod. EPERM (`security.*`/`trusted.*` without
+  root, `user.*` on a symlink) and EOPNOTSUPP are skipped, like a chown we may not make. Any
+  other error is returned, naming the attribute and the path.
+- New unit test: `user.*` xattrs on a read-only dir and file (with a value containing `=`,
+  `\n`, NUL and non-UTF-8 bytes), no leak to the next entry, `trusted.*` applied only as
+  root, a refused symlink xattr, and a NUL in the name rejected. I checked it fails when the
+  file's `set_xattrs` call is removed. No new crates.
+
+**Why this step**
+I still can't read CI's live pull result from this session, so M2 can't be closed here.
+Xattrs were the documented unpacker gap that changes what an image *does*. Some distro images
+give tools like `ping` a file capability (`security.capability`) instead of the setuid bit,
+and without it those tools lose their privilege once a root `run` uses the rootfs.
+
+**Gotcha worth sharing**
+`chown` clears `security.capability` as well as setuid bits. Set xattrs and then chown, and
+every file capability in the image quietly disappears. The order has to be
+chown -> xattrs -> chmod. Directories have a second trap. We defer a dir's chmod until after
+its children are written, and its xattrs have to go before that deferred chmod too: setting a
+`user.*` xattr needs write permission on the inode (xattr(7)), which a `0o555` dir doesn't
+give its non-root owner.
+
+**Not tested**
+`security.capability` itself: setting it needs CAP_SETFCAP, and tests don't run as root. Its
+place after the chown is checked by reading the code, not by a test.
+
+**Next step**
+Read the CI result of the live Docker Hub pull. If it passed, mark M2 done. If not, fix what
+its error names. Device nodes stay skipped until unpacking runs as root.
