@@ -43,7 +43,11 @@ pub struct Spec {
 
 impl Spec {
     pub fn new(rootfs: PathBuf, args: Vec<String>) -> Self {
-        Spec { rootfs, args, hostname: "rcontainer".into() }
+        Spec {
+            rootfs,
+            args,
+            hostname: "rcontainer".into(),
+        }
     }
 }
 
@@ -83,7 +87,15 @@ fn run(spec: &Spec) -> std::io::Result<i32> {
     // Stop our mounts (proc) from propagating back to the host.
     let root = CString::new("/").unwrap();
     check(
-        unsafe { mount(std::ptr::null(), root.as_ptr(), std::ptr::null(), MS_REC | MS_PRIVATE, std::ptr::null()) },
+        unsafe {
+            mount(
+                std::ptr::null(),
+                root.as_ptr(),
+                std::ptr::null(),
+                MS_REC | MS_PRIVATE,
+                std::ptr::null(),
+            )
+        },
         "make / private",
     )?;
 
@@ -94,14 +106,26 @@ fn run(spec: &Spec) -> std::io::Result<i32> {
     let proc_dir = CString::new("/proc").unwrap();
 
     let mut cmd = Command::new(&spec.args[0]);
-    cmd.args(&spec.args[1..]).env_clear().env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.args(&spec.args[1..]).env_clear().env(
+        "PATH",
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    );
     unsafe {
         cmd.pre_exec(move || {
-            check(sethostname(hostname.as_ptr() as *const c_char, hostname.len()), "sethostname")?;
+            check(
+                sethostname(hostname.as_ptr() as *const c_char, hostname.len()),
+                "sethostname",
+            )?;
             check(chroot(rootfs.as_ptr()), "chroot")?;
             check(chdir(root.as_ptr()), "chdir")?;
             // Best effort: rootfs may not have /proc.
-            mount(proc_.as_ptr(), proc_dir.as_ptr(), proc_.as_ptr(), 0, std::ptr::null());
+            mount(
+                proc_.as_ptr(),
+                proc_dir.as_ptr(),
+                proc_.as_ptr(),
+                0,
+                std::ptr::null(),
+            );
             Ok(())
         });
     }
@@ -157,6 +181,13 @@ mod tests {
     fn spec_defaults() {
         let spec = Spec::new("/r".into(), s(&["sh"]));
         assert_eq!(spec.hostname, "rcontainer");
-        assert_eq!(spec, Spec { rootfs: "/r".into(), args: s(&["sh"]), hostname: "rcontainer".into() });
+        assert_eq!(
+            spec,
+            Spec {
+                rootfs: "/r".into(),
+                args: s(&["sh"]),
+                hostname: "rcontainer".into()
+            }
+        );
     }
 }
