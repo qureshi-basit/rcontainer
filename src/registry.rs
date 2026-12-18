@@ -136,15 +136,21 @@ impl<T: Transport> Registry<T> {
         Manifest::parse(body).map_err(invalid)
     }
 
-    /// `GET`s an API path. On the first 401, fetches an anonymous pull token and retries.
+    /// `GET`s an API path. On a 401, fetches an anonymous pull token and retries once.
+    ///
+    /// A 401 while holding a token means it expired (Docker Hub's last 300 s, shorter than a
+    /// big pull), so it is replaced. One retry per request: a registry that keeps refusing
+    /// fails here instead of looping.
     fn get(&mut self, path: &str, accept: &str) -> io::Result<Response> {
         let url = format!("{}{path}", self.base);
         let mut resp = self.send(&url, accept)?;
-        if resp.status == 401 && self.token.is_none() {
+        if resp.status == 401 {
             let challenge = resp
                 .header("WWW-Authenticate")
                 .ok_or_else(|| invalid(format!("GET {url}: 401 without WWW-Authenticate")))?;
             let challenge = BearerChallenge::parse(challenge).map_err(invalid)?;
+            // Drop the stale token first: `send` would otherwise attach it to the token request.
+            self.token = None;
             self.token = Some(self.fetch_token(&challenge)?);
             resp = self.send(&url, accept)?;
         }
@@ -391,6 +397,50 @@ mod tests {
         // The token goes to the registry, never to the token server or the CDN.
         let auths: Vec<_> = log.iter().map(|(_, a)| a.is_some()).collect();
         assert_eq!(auths, [false, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn replaces_an_expired_token_and_retries_once() {
+        let path = "/v2/library/alpine/manifests/3.21";
+        // The token the registry accepts right now: the auth server's latest, or none once
+        // the test "expires" it. `refuse` makes the registry turn every token down.
+        let valid = Rc::new(RefCell::new(None::<String>));
+        let refuse = Rc::new(RefCell::new(false));
+        let issued = Rc::new(RefCell::new(0));
+        let log = Log::default();
+        let (v, r, n) = (valid.clone(), refuse.clone(), issued.clone());
+        let mut reg = fake("alpine:3.21", &log, move |url, auth| {
+            if url.starts_with("https://auth.docker.io:443/token?") {
+                *n.borrow_mut() += 1;
+                let token = format!("t{}", n.borrow());
+                *v.borrow_mut() = Some(format!("Bearer {token}"));
+                return resp(200, &[], format!(r#"{{"token": "{token}"}}"#).as_bytes());
+            }
+            if !*r.borrow() && auth.is_some() && auth == v.borrow().as_deref() {
+                return resp(200, &[], b"ok");
+            }
+            let challenge =
+                r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io""#;
+            resp(401, &[("WWW-Authenticate", challenge)], b"")
+        });
+
+        assert_eq!(reg.get(path, "*/*").unwrap().body, b"ok");
+        assert_eq!(reg.token.as_deref(), Some("t1"));
+
+        *valid.borrow_mut() = None; // t1 expires mid-pull
+        assert_eq!(reg.get(path, "*/*").unwrap().body, b"ok");
+        assert_eq!(reg.token.as_deref(), Some("t2"));
+
+        *refuse.borrow_mut() = true;
+        let err = reg.get(path, "*/*").unwrap_err().to_string();
+        assert!(err.ends_with("HTTP 401"), "{err}");
+        assert_eq!(*issued.borrow(), 3, "one fresh token per request, no loop");
+
+        // No token, stale or fresh, is ever sent to the token server.
+        let log = log.borrow();
+        let to_auth = log.iter().filter(|(u, _)| u.contains("auth.docker.io"));
+        assert!(to_auth.clone().all(|(_, a)| a.is_none()));
+        assert_eq!(to_auth.count(), 3);
     }
 
     /// A local registry serving a two-layer image (gzip base, plain-tar upper) whose config

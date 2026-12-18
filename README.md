@@ -32,7 +32,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP and HTTPS
   servers, refusing untrusted or misnamed certificates, giving up on a hung name
   lookup, and connecting past a blackholed address without waiting out its timeout), the
-  registry pull flow against a scripted fake registry (token, index, redirects, and a
+  registry pull flow against a scripted fake registry (token, expired-token refresh, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
@@ -104,7 +104,8 @@ image, unpack it, run it isolated with limits and networking.
     starts every 250 ms until one connects, so a dead IPv6 route doesn't cost 30 s per
     address. It doesn't follow redirects; `registry` does.
   - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (anonymous
-    Bearer token on the first 401), picks `linux/<host arch>` from an index and returns the
+    Bearer token on a 401, replaced with a fresh one if it expires mid-pull, one retry per
+    request), picks `linux/<host arch>` from an index and returns the
     config and layer descriptors; `blob` downloads one and checks its size and digest; `pull`
     fetches the config, then applies every layer to a rootfs (gzip or plain tar by media type,
     zstd refused) once its uncompressed bytes match the config's `diff_id`. Follows
@@ -128,7 +129,8 @@ image, unpack it, run it isolated with limits and networking.
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
   `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, FIFOs and device
-  nodes, a DNS-lookup timeout, and Happy Eyeballs connects done; the opt-in live Docker Hub
+  nodes, a DNS-lookup timeout, Happy Eyeballs connects, and refreshing expired pull tokens
+  done; the opt-in live Docker Hub
   pull test passes locally and is wired into CI, and M2 closes once it passes there)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
