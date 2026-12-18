@@ -59,3 +59,35 @@ quoted-strings ends up shorter than the regex that would try to handle both case
 Add the HTTPS client (the first dependency) and fetch the manifest for a `Reference`: try
 the request, parse the 401 challenge with `BearerChallenge`, fetch the token from
 `token_url`, then retry with `Authorization: Bearer <token>`.
+
+## 2026-12-18 — M2: classify layer entries (whiteouts, opaque dirs, traversal)
+
+**What changed**
+- New `src/layer.rs`: `layer::Entry::classify(tar_path)` maps a layer tarball path to
+  `Extract(path)`, `Whiteout(path)` (`.wh.<name>`: delete `<name>` from lower layers),
+  `Opaque(dir)` (`.wh..wh..opq`: hide everything lower layers put in `dir`) or `Ignore`
+  (other `.wh..wh.*` AUFS bookkeeping such as `.wh..wh.plnk`).
+- Paths are normalised relative to the rootfs (`/etc`, `./etc`, `etc//` are the same), and
+  any `..` component is rejected, so `rootfs.join(path)` cannot leave the rootfs.
+- 3 new tests. Still no crates.
+
+**Why this step**
+The previous entry planned the HTTPS client next. It needs the first crate, and this build
+machine has no cached crates, so a reliable fmt/clippy/test run wasn't guaranteed. Whiteouts
+are named in the M2 milestone and pure, so they can be done and tested offline. The unpacker
+will run classification on every entry of every layer, and it is also where the security
+check belongs.
+
+**Gotcha worth sharing**
+A layer tarball is untrusted input that decides where files land on your disk. An entry
+named `../../etc/cron.d/x` is a textbook "tar slip". In Rust, `Path::components()` already
+does the hard part: it folds `//`, interior `./` and trailing `/`, and gives `..` its own
+`ParentDir` variant. Rebuilding the path from `Normal` components only (and erroring on
+`ParentDir`) is a shorter and stricter guard than string checks like `contains("..")`, which
+also reject a legitimate file named `a..b`.
+
+**Next step**
+Still the HTTPS client (first dependency) to fetch manifest and blobs. After that comes
+unpacking a gzip'd layer tar into a directory using `Entry::classify`. Opaque dirs must only
+clear *lower*-layer content, so the unpacker has to apply them before the same layer's own
+entries.
