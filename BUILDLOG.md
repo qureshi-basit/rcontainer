@@ -507,3 +507,34 @@ That is a guess I didn't confirm. M2 stays open until the CI step passes.
 Check the CI result of the live step. If it passes, mark M2 done. If it fails, the error
 message names the failing request. Either way, a resolver timeout (resolve on a helper
 thread with a deadline) would turn a silent DNS hang into an error.
+
+## 2026-12-18 — M2: time out hung DNS lookups
+
+**What changed**
+- `http::connect` now resolves the registry host through `resolve`, which runs std's blocking
+  `to_socket_addrs` on a named helper thread and waits on an `mpsc` channel with
+  `recv_timeout(30 s)`. A hung lookup becomes a `TimedOut` error that names the host.
+- Lookup errors now say which host failed (`resolve nx.invalid: ...`), and a panicking resolver
+  thread becomes an error instead of a hang.
+- 3 new unit tests via an injectable `resolve_with` (hung lookup gives up within the
+  deadline, answers and errors pass through, IP literals resolve with no network). No new
+  crates.
+
+**Why this step**
+Running the opt-in live test (`cargo test --test live_registry -- --ignored`) on this machine
+hung with no output until a 5-minute `timeout` killed it. Connect, read and write were already
+bounded, so name resolution was the one wait left without a deadline. I couldn't run network
+diagnostics here, so I haven't confirmed DNS was the cause. This change makes sure that path
+ends in an error.
+
+**Gotcha worth sharing**
+You can't cancel `getaddrinfo`. std's `ToSocketAddrs` blocks with no timeout parameter, and
+there's no portable way to interrupt it. The usual fix is to run the lookup on its own thread
+and stop waiting for it: `recv_timeout` on a channel, and when time runs out, return the error
+and leave the thread to finish by itself. Its late `send` fails quietly because the receiver
+has already been dropped. The cost is one leaked thread per hung lookup, which is fine for a
+CLI that is about to exit with an error.
+
+**Next step**
+Run the live test again where the network is reachable (CI). It should now either pass or fail
+with an error naming the request that stalled. If it passes, mark M2 done.
