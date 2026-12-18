@@ -16,21 +16,23 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
 - The container's exit code is passed through.
 - `rcontainer pull <image> <dir>` resolves `image` (`linux/<host arch>` from an index),
   downloads each layer, checks its digest, gunzips it and unpacks it (whiteouts applied)
-  into `<dir>`, which must be missing or empty. Only loopback registries are reachable
-  for now (plain HTTP, e.g. a local `registry:2` at `localhost:5000/...`): Docker Hub and
-  other `https://` registries fail until TLS lands. Tested against a scripted fake
-  registry, not yet against a live one. The image config (`Cmd`, `Env`) isn't saved yet.
+  into `<dir>`, which must be missing or empty. Loopback registries (e.g. a local
+  `registry:2` at `localhost:5000/...`) are reached over plain HTTP, all others over HTTPS
+  (rustls, certificates checked against Mozilla's roots). The flow is tested against a
+  scripted fake registry and TLS against a loopback rustls server; neither has been
+  tested against a live registry yet. The image config (`Cmd`, `Env`) isn't saved yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 blob digests (FIPS 180-4 vectors and `sha256sum`),
-  HTTP/1.1 request/response handling (including a `GET` against a loopback server), the
+  HTTP/1.1 request/response handling (including `GET`s against loopback HTTP and HTTPS
+  servers, and refusing untrusted or misnamed certificates), the
   registry pull flow against a scripted fake registry (token, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
   layer tarballs into a temp directory. They do not
   need root, network access or namespaces, and run in CI on every push.
 
-What it does **not** do yet: no pulls from https registries (TLS), no image config, no
+What it does **not** do yet: no image config, no private-registry logins, no
 cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
 networking namespace, no `pivot_root` (chroot only, so not a hard security boundary),
 no OCI spec. Linux only.
@@ -77,20 +79,22 @@ image, unpack it, run it isolated with limits and networking.
     descriptor's `sha256:` digest. sha512 digests are refused for now.
   - `http` — std-only HTTP/1.1 client: `Url` parsing, `GET` requests (CR/LF in header values
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
-    on the header section. `get` speaks plain `http://` over `TcpStream` (enough for a local
-    `registry:2`). `https://` is refused until a TLS transport lands, and redirects aren't
-    followed yet.
+    on the header section. `get` speaks plain `http://` over `TcpStream` and `https://` over
+    rustls (TLS 1.2/1.3, Mozilla roots via `webpki-roots`, host name checked), with 30 s
+    connect and idle read/write timeouts. It doesn't follow redirects; `registry` does.
   - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (anonymous
     Bearer token on the first 401), picks `linux/<host arch>` from an index and returns the
     config and layer descriptors; `blob` downloads one and checks its size and digest; `pull`
     applies every layer to a rootfs (gzip or plain tar by media type, zstd refused). Follows
     redirects (at most 5, never https -> http) and sends the token only to the registry host,
     not to the CDN a blob redirects to. Loopback registries use `http://`, everything else
-    `https://` (so for now only a local `registry:2` is reachable for real).
+    `https://`.
   - `json` — a strict std-only JSON reader (`Value` tree, exact integer sizes, nesting limit).
   - `manifest` — parses an OCI/Docker v2 image index (pick an `os`/`architecture`) or image
     manifest (config + ordered layer descriptors), validating every digest.
-- No crates: the few syscalls are declared in an `extern "C"` block against the libc std
+- One crate family, for TLS only: `rustls` (aws-lc-rs provider) and `webpki-roots`;
+  `rcgen` is a dev-dependency that mints throwaway test certificates. Everything else is
+  std, and the few syscalls are declared in an `extern "C"` block against the libc std
   already links.
 
 ## Milestones
@@ -99,9 +103,9 @@ image, unpack it, run it isolated with limits and networking.
 - M2 — OCI image pull/unpack (registry v2 API, layer tarballs, whiteouts) (in progress:
   image-reference parsing, Bearer-challenge/token-URL parsing, layer whiteout
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
-  blob verification, a plain-HTTP/1.1 client and the registry fetch flow (token, index,
-  verified blobs) and the `pull` command (plain-HTTP registries only) done; TLS and
-  saving the image config next)
+  blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
+  (token, index, verified blobs) and the `pull` command done; saving the image config and
+  a check against a live registry next)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)

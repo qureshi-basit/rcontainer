@@ -1,15 +1,23 @@
 //! A minimal std-only HTTP/1.1 client for the registry v2 API (M2).
 //!
 //! The message layer (`write_request`, `read_response`) works over any `Read`/`Write`
-//! stream, so a TLS stream can be dropped in later. `get` connects with a plain
-//! `TcpStream`, which is enough for `http://` registries such as `localhost:5000`.
+//! stream. `get` runs it over a plain `TcpStream` for `http://` (e.g. `localhost:5000`)
+//! and over a rustls stream, verified against Mozilla's root store, for `https://`.
 //! Every request sends `Connection: close`, so there is no keep-alive state to track.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 /// Cap on the status line plus headers: a hostile server cannot make us buffer forever.
 const MAX_HEAD: u64 = 64 * 1024;
+
+/// Connect timeout per address, and the longest a read or write may sit idle.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An `http(s)://host[:port]/path?query` URL, split the way a request needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,19 +174,70 @@ pub fn read_response(r: impl BufRead) -> io::Result<Response> {
     Ok(resp)
 }
 
-/// Sends `GET url` over plain TCP and reads the whole response.
+/// Sends `GET url` and reads the whole response: plain TCP for `http://`, TLS for
+/// `https://` with the server certificate checked against Mozilla's roots and `url.host`.
 ///
-/// shortcut: `https://` is refused until a TLS transport lands (the first crate); no
-/// redirects are followed, so callers see 3xx responses themselves.
+/// No redirects are followed, so callers see 3xx responses themselves.
 pub fn get(url: &Url, headers: &[(&str, &str)]) -> io::Result<Response> {
-    if url.https {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "https:// needs a TLS transport, not built yet",
-        ));
+    static WEB_PKI: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    let tls = WEB_PKI.get_or_init(|| {
+        tls_config(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+    });
+    get_with(url, headers, tls)
+}
+
+/// TLS 1.2/1.3 client settings trusting only `roots`.
+fn tls_config(roots: RootCertStore) -> Arc<ClientConfig> {
+    // Name the provider instead of relying on the process default, which panics at
+    // runtime if another crate ever enables a second one.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+/// Connects to the first reachable address of `url`, with a bounded connect and idle
+/// read/write timeouts, so a blackholed registry fails instead of hanging the pull.
+///
+/// shortcut: name resolution itself has no timeout (std's resolver is blocking).
+fn connect(url: &Url) -> io::Result<TcpStream> {
+    let mut last = None;
+    for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
+            Ok(tcp) => {
+                tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+                tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+                return Ok(tcp);
+            }
+            Err(e) => last = Some(io::Error::new(e.kind(), format!("connect {addr}: {e}"))),
+        }
     }
-    let stream = TcpStream::connect((url.host.as_str(), url.port))?;
-    write_request(&stream, url, headers)?;
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}: no addresses", url.host),
+        )
+    }))
+}
+
+fn get_with(url: &Url, headers: &[(&str, &str)], tls: &Arc<ClientConfig>) -> io::Result<Response> {
+    let tcp = connect(url)?;
+    if !url.https {
+        write_request(&tcp, url, headers)?;
+        return read_response(BufReader::new(tcp));
+    }
+    // An IP-literal host is checked against the certificate's IP SANs, a name against DNS SANs.
+    let name = ServerName::try_from(url.host.clone())
+        .map_err(|e| invalid(format!("TLS server name {:?}: {e}", url.host)))?;
+    let conn = ClientConnection::new(Arc::clone(tls), name).map_err(io::Error::other)?;
+    // The handshake runs on first write; a bad certificate surfaces there as InvalidData.
+    let mut stream = StreamOwned::new(conn, tcp);
+    write_request(&mut stream, url, headers)?;
     read_response(BufReader::new(stream))
 }
 
@@ -335,33 +394,92 @@ mod tests {
         assert!(read(&endless).is_err());
     }
 
+    /// Reads one request head from `s`, answers `200 {}` and returns the request.
+    fn serve_once(mut s: impl Read + Write) -> io::Result<String> {
+        let mut req = String::new();
+        let mut reader = BufReader::new(&mut s);
+        while reader.read_line(&mut req)? > 2 {}
+        drop(reader);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")?;
+        s.flush()?;
+        Ok(req)
+    }
+
     #[test]
     fn get_over_loopback() {
         // A one-shot server on 127.0.0.1: real sockets, no network access needed.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (conn, _) = listener.accept().unwrap();
-            let mut req = String::new();
-            let mut reader = BufReader::new(&conn);
-            while reader.read_line(&mut req).unwrap() > 2 {}
-            (&conn)
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                .unwrap();
-            req
-        });
+        let server = thread::spawn(move || serve_once(&listener.accept()?.0));
 
         let url = Url::parse(&format!("http://127.0.0.1:{port}/v2/")).unwrap();
         let resp = get(&url, &[("Accept", "application/json")]).unwrap();
         assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
-        let req = server.join().unwrap();
+        let req = server.join().unwrap().unwrap();
         assert!(req.starts_with(&format!("GET /v2/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n")));
         assert!(req.contains("Accept: application/json\r\n"));
+    }
 
-        let https = Url::parse("https://registry-1.docker.io/v2/").unwrap();
-        assert_eq!(
-            get(&https, &[]).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+    /// A one-shot TLS server on 127.0.0.1 presenting a fresh self-signed `localhost` cert.
+    /// Returns the port, the cert (to trust it or not) and the server thread.
+    fn tls_server() -> (
+        u16,
+        rustls::pki_types::CertificateDer<'static>,
+        thread::JoinHandle<io::Result<String>>,
+    ) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let conn = rustls::ServerConnection::new(Arc::new(config)).map_err(io::Error::other)?;
+            let mut tls = StreamOwned::new(conn, listener.accept()?.0);
+            let req = serve_once(&mut tls)?;
+            tls.conn.send_close_notify();
+            tls.flush()?;
+            Ok(req)
+        });
+        (port, cert.der().clone(), server)
+    }
+
+    #[test]
+    fn https_get_with_trusted_cert() {
+        let (port, cert, server) = tls_server();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+
+        let url = Url::parse(&format!("https://localhost:{port}/v2/")).unwrap();
+        let resp = get_with(&url, &[("Accept", "application/json")], &tls_config(roots)).unwrap();
+        assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
+        let req = server.join().unwrap().unwrap();
+        assert!(req.starts_with(&format!("GET /v2/ HTTP/1.1\r\nHost: localhost:{port}\r\n")));
+    }
+
+    #[test]
+    fn https_rejects_untrusted_or_misnamed_certs() {
+        // The real `get` trusts only Mozilla's roots, so a self-signed cert fails.
+        let (port, _, server) = tls_server();
+        let url = Url::parse(&format!("https://localhost:{port}/")).unwrap();
+        let err = get(&url, &[]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("UnknownIssuer"), "{err}");
+        assert!(server.join().unwrap().is_err(), "server saw no request");
+
+        // A trusted cert for `localhost` is still refused when we dialled 127.0.0.1.
+        let (port, cert, server) = tls_server();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let err = get_with(&url, &[], &tls_config(roots)).unwrap_err();
+        assert!(err.to_string().contains("not valid for name"), "{err}");
+        assert!(server.join().unwrap().is_err());
     }
 }
