@@ -17,40 +17,45 @@ pub struct BearerChallenge {
 }
 
 impl BearerChallenge {
-    /// Parses a `WWW-Authenticate` header value (RFC 7235 auth-params).
+    /// Parses a `WWW-Authenticate` header value (RFC 7235) and returns its `Bearer` challenge.
     ///
-    /// shortcut: expects a single challenge; a header listing several (`Basic ..., Bearer ...`)
-    /// is rejected. Split on schemes if a registry ever sends that.
+    /// The value may list several challenges (`Basic realm="x", Bearer realm="y"`); the others
+    /// are skipped. A new challenge starts wherever a token is *not* followed by `=`, since
+    /// commas separate both challenges and the `name=value` auth-params inside one.
+    ///
+    /// shortcut: token68 credentials (`Negotiate abc==`) in a non-Bearer challenge are not
+    /// understood; registries send auth-params, so handle token68 if one ever doesn't.
     pub fn parse(header: &str) -> Result<Self, String> {
         let err = |why: &str| format!("bad WWW-Authenticate {header:?}: {why}");
-        let header = header.trim();
-        let (scheme, mut rest) = header.split_once([' ', '\t']).unwrap_or((header, ""));
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(err("not a Bearer challenge"));
-        }
-
-        let (mut realm, mut service) = (None, None);
+        let mut rest = header;
         loop {
             rest = rest.trim_start_matches([' ', '\t', ',']);
             if rest.is_empty() {
-                break;
+                return Err(err("no Bearer challenge"));
             }
-            let (name, after) = rest
-                .split_once('=')
-                .ok_or_else(|| err("expected name=value"))?;
-            let (value, after) = parse_value(after.trim_start()).map_err(|e| err(&e))?;
-            match name.trim().to_ascii_lowercase().as_str() {
+            let end = rest.find([' ', '\t', ',']).unwrap_or(rest.len());
+            let scheme = &rest[..end];
+            let (params, after) = parse_params(&rest[end..]).map_err(|e| err(&e))?;
+            rest = after;
+            if scheme.eq_ignore_ascii_case("bearer") {
+                return Self::from_params(params).map_err(err);
+            }
+        }
+    }
+
+    fn from_params(params: Params) -> Result<Self, &'static str> {
+        let (mut realm, mut service) = (None, None);
+        for (name, value) in params {
+            match name.to_ascii_lowercase().as_str() {
                 "realm" => realm = Some(value),
                 "service" => service = Some(value),
                 _ => {}
             }
-            rest = after;
         }
-
-        let realm = realm.ok_or_else(|| err("missing realm"))?;
+        let realm = realm.ok_or("missing realm")?;
         // The registry picks where we send the token request; never let it pick a non-HTTP URL.
         if !(realm.starts_with("https://") || realm.starts_with("http://")) {
-            return Err(err("realm must be an http(s) URL"));
+            return Err("realm must be an http(s) URL");
         }
         Ok(BearerChallenge { realm, service })
     }
@@ -65,6 +70,28 @@ impl BearerChallenge {
         query.push(format!("scope={}", encode(&scope)));
         let sep = if self.realm.contains('?') { '&' } else { '?' };
         format!("{}{sep}{}", self.realm, query.join("&"))
+    }
+}
+
+/// One challenge's auth-params as `(name, value)`, names in the server's case.
+type Params = Vec<(String, String)>;
+
+/// Reads one challenge's `name=value` auth-params and returns them with the remainder, which
+/// starts at the next challenge's scheme (or is empty).
+fn parse_params(mut rest: &str) -> Result<(Params, &str), String> {
+    let mut params = Vec::new();
+    loop {
+        let start = rest.trim_start_matches([' ', '\t', ',']);
+        let end = start.find([' ', '\t', ',', '=']).unwrap_or(start.len());
+        let Some(value) = start[end..]
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix('=')
+        else {
+            return Ok((params, rest));
+        };
+        let (value, after) = parse_value(value.trim_start())?;
+        params.push((start[..end].to_string(), value));
+        rest = after;
     }
 }
 
@@ -142,10 +169,30 @@ mod tests {
     }
 
     #[test]
+    fn picks_bearer_from_a_challenge_list() {
+        // Basic first, with a quoted comma that must not split the list, then Bearer.
+        let c = parse(
+            r#"Basic realm="a, b",charset="UTF-8", Bearer realm="https://r/t",service=s, Foo x=1"#,
+        );
+        assert_eq!(c.realm, "https://r/t");
+        assert_eq!(c.service.as_deref(), Some("s"));
+        // Bearer first: a later challenge's params must not leak into it.
+        let c = parse(r#"Bearer realm="https://r/t", Basic realm="https://evil/", service=x"#);
+        assert_eq!(c.service, None);
+        // An unknown scheme with no params before Bearer.
+        assert_eq!(
+            parse(r#"Foo, Bearer realm="https://r/t""#).realm,
+            "https://r/t"
+        );
+    }
+
+    #[test]
     fn rejects_malformed() {
         for bad in [
             "",
             r#"Basic realm="registry""#,
+            r#"Basic realm="registry", Digest realm="x", nonce="y""#,
+            r#"Basic realm="unterminated, Bearer realm="https://a/t""#,
             "Bearer",
             r#"Bearer service="x""#,
             r#"Bearer realm="https://a/t"#,

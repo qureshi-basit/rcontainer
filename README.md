@@ -79,8 +79,9 @@ image, unpack it, run it isolated with limits and networking.
 - `src/lib.rs` — pure, root-free logic, unit-tested on its own:
   - `reference` — parses Docker-style image references (`alpine` ->
     `docker.io/library/alpine:latest`; `localhost:5000/app@sha256:...`).
-  - `auth` — parses a registry's `WWW-Authenticate: Bearer realm=...,service=...` challenge
-    and builds the anonymous pull-token URL for a `Reference`.
+  - `auth` — finds the `Bearer realm=...,service=...` challenge in a registry's
+    `WWW-Authenticate` header(s), skipping other schemes such as `Basic`, and builds the
+    anonymous pull-token URL for a `Reference`.
   - `layer` — classifies each layer-tarball path as extract, whiteout (`.wh.<name>`) or
     opaque directory (`.wh..wh..opq`), normalised relative to the rootfs, rejecting `..`
     traversal.
@@ -143,7 +144,8 @@ image, unpack it, run it isolated with limits and networking.
   nodes, a DNS-lookup timeout, Happy Eyeballs connects, refreshing expired pull tokens, and
   rootless writes into lower layers' read-only directories, streaming each decompressed
   layer to a staging file instead of memory, and picking the right `arm/v5|v6|v7` image
-  for a 32-bit arm host (unit-tested only; no arm hardware here) done; the opt-in live Docker Hub
+  for a 32-bit arm host (unit-tested only; no arm hardware here), and finding the Bearer
+  challenge when a registry sends several (`Basic` and `Bearer`) done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)
