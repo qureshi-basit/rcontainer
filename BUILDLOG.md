@@ -1116,3 +1116,40 @@ only that vector while `abc` and the empty string still pass.
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`).
+
+## 2026-12-18 — M2: apply PAX global headers when unpacking layers
+
+**What changed**
+- `unpack` now parses PAX global (`g`) headers instead of skipping them. Their records
+  (`mtime`, `uid`, `gid`, `path`, `linkpath`, `size`, `SCHILY.xattr.*`) are defaults for
+  every later entry. An entry's own `x` records still win, and a later `g` replaces an earlier
+  value for the same key.
+- New `Pending::or(&global)` merges the two. Global xattrs are set first, so an entry's own
+  value for the same name is written last and wins.
+- All `g` payloads in a layer are capped at 1 MiB in total. Each `g` was already capped on
+  its own, but the global set is cloned for every entry, so many small `g` headers could
+  otherwise grow it without bound.
+- New test `global_pax_records_apply_to_every_later_entry`: an entry before any `g` keeps its
+  header mtime, files and dirs after it take the global mtime, `x` overrides `g` for its own
+  entry only, a second `g` replaces the first, an unknown `comment` key is ignored, and two
+  half-MiB globals are refused. fmt, clippy `-D warnings` and 84 unit tests pass.
+
+**Why this step**
+Closing M2 still waits on a human reading CI, which this run can't do (`gh` is denied). Of the
+`shortcut:` notes left in the source, this was the only one where `pull` gave a wrong result
+without an error: a layer whose writer put shared metadata in a global header unpacked with
+the per-entry header values instead. The other notes (token68 auth, URL userinfo, IPv6
+literals) fail with an error.
+
+**Gotcha worth sharing**
+The common `g` header in the wild is the `pax_global_header` that `git archive` writes. It
+holds only `comment=<commit id>`, so a reader that skips `g` gets lucky. Readers differ here:
+Go's `archive/tar` returns a global header as its own entry and doesn't merge it, while
+POSIX, GNU tar and Python's `tarfile` apply it to every later member. Docker writes layers
+with Go, so its own layers never depend on this. A layer built by other tools can. When I
+went to cap the payload, I found the per-header 1 MiB limit wasn't enough. Globals pile up
+and are copied for every entry, so the limit has to be on the total.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`).

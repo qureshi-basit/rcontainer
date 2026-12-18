@@ -34,6 +34,11 @@ const MAX_META: u64 = 1 << 20;
 /// then write `x/etc/...`.
 pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
     let mut pending = Pending::default();
+    // PAX global (`g`) records: defaults for every later entry, under its own `x` records.
+    let mut global = Pending::default();
+    // Total size of the `g` payloads, capped so repeated global headers can't grow `global`
+    // (cloned for every entry) without bound.
+    let mut global_size = 0;
     // Paths (and their ancestors) this layer created. Whiteouts and opaque markers only hide
     // lower layers, never the layer's own entries, whatever order the tar lists them in.
     let mut written = HashSet::new();
@@ -54,10 +59,15 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
             b'x' => pending.parse_pax(&read_meta(&mut layer, header.size)?)?,
             b'L' => pending.path = Some(text(&read_meta(&mut layer, header.size)?)?),
             b'K' => pending.link = Some(text(&read_meta(&mut layer, header.size)?)?),
-            // shortcut: global PAX headers are ignored; parse them if a registry ever needs it.
-            b'g' => skip(&mut layer, header.size + padding(header.size))?,
+            b'g' => {
+                global_size += header.size;
+                if global_size > MAX_META {
+                    return Err(invalid("global PAX headers too large"));
+                }
+                global.parse_pax(&read_meta(&mut layer, header.size)?)?;
+            }
             _ => {
-                let pending = mem::take(&mut pending);
+                let pending = mem::take(&mut pending).or(&global);
                 let size = pending.size.unwrap_or(header.size);
                 let path = pending.path.unwrap_or(header.path);
                 let link = pending.link.unwrap_or(header.link);
@@ -185,8 +195,8 @@ impl Header {
     }
 }
 
-/// Values from PAX (`x`) or GNU (`L`, `K`) headers that override the next entry's header.
-#[derive(Default)]
+/// Values from PAX (`x`, `g`) or GNU (`L`, `K`) headers that override an entry's header.
+#[derive(Clone, Default)]
 struct Pending {
     path: Option<String>,
     link: Option<String>,
@@ -199,6 +209,21 @@ struct Pending {
 }
 
 impl Pending {
+    /// This entry's overrides, with `global`'s filling the fields it doesn't set (POSIX pax:
+    /// `g` records apply to every later entry, `x` records win for their own entry). Global
+    /// xattrs come first, so an entry's own value for the same name is set last and wins.
+    fn or(self, global: &Pending) -> Pending {
+        Pending {
+            path: self.path.or_else(|| global.path.clone()),
+            link: self.link.or_else(|| global.link.clone()),
+            size: self.size.or(global.size),
+            mtime: self.mtime.or(global.mtime),
+            uid: self.uid.or(global.uid),
+            gid: self.gid.or(global.gid),
+            xattrs: global.xattrs.iter().cloned().chain(self.xattrs).collect(),
+        }
+    }
+
     /// Parses PAX records, each `"<len> <key>=<value>\n"` where `<len>` counts the whole record.
     fn parse_pax(&mut self, mut data: &[u8]) -> io::Result<()> {
         let bad = || invalid("malformed PAX header");
@@ -967,6 +992,49 @@ pub(crate) mod tests {
         );
 
         assert!(time(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn global_pax_records_apply_to_every_later_entry() {
+        let tmp = TempDir::new("pax-global");
+        let root = &tmp.0;
+        let layer = Tar::default()
+            .entry_at("early", b'0', b"x", "", 0o644, 1_000) // before any `g`: untouched
+            // `git archive` writes a `comment` like this one; unknown keys are ignored.
+            .entry(
+                "g",
+                b'g',
+                &pax(&[("comment", b"abc"), ("mtime", b"2000")]),
+                "",
+                0,
+            )
+            .entry_at("a", b'0', b"x", "", 0o644, 9_000)
+            .entry_at("d/", b'5', b"", "", 0o755, 9_000)
+            .entry("x", b'x', &pax(&[("mtime", b"3000")]), "", 0)
+            .entry_at("own", b'0', b"x", "", 0o644, 9_000) // `x` beats `g`
+            .entry_at("b", b'0', b"x", "", 0o644, 9_000) // and only for its own entry
+            .entry("g", b'g', &pax(&[("mtime", b"4000")]), "", 0)
+            .entry_at("c", b'0', b"x", "", 0o644, 9_000) // a later `g` replaces the value
+            .bytes();
+        unpack(layer.as_slice(), root).unwrap();
+
+        let mtime = |p: &str| fs::symlink_metadata(root.join(p)).unwrap().mtime();
+        assert_eq!(mtime("early"), 1_000);
+        assert_eq!(mtime("a"), 2_000);
+        assert_eq!(mtime("d"), 2_000);
+        assert_eq!(mtime("own"), 3_000);
+        assert_eq!(mtime("b"), 2_000);
+        assert_eq!(mtime("c"), 4_000);
+
+        // Each `g` fits in MAX_META, but together they don't.
+        let half = pax(&[("comment", &vec![b'c'; MAX_META as usize / 2])]);
+        let too_much = Tar::default()
+            .entry("g", b'g', &half, "", 0)
+            .entry("g", b'g', &half, "", 0)
+            .file("f", "x\n")
+            .bytes();
+        let err = unpack(too_much.as_slice(), &root.join("too-much")).unwrap_err();
+        assert!(err.to_string().contains("global PAX"), "{err}");
     }
 
     #[test]

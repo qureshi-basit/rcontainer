@@ -90,7 +90,8 @@ image, unpack it, run it isolated with limits and networking.
     opaque directory (`.wh..wh..opq`), normalised relative to the rootfs, rejecting `..`
     traversal.
   - `unpack` — reads an uncompressed layer tar stream (ustar, GNU long names, PAX `path`/
-    `linkpath`/`size`) onto a rootfs directory: files, dirs, symlinks, hard links and modes,
+    `linkpath`/`size`, and PAX global headers as defaults for every later entry, capped at
+    1 MiB in total) onto a rootfs directory: files, dirs, symlinks, hard links and modes,
     with whiteouts and opaque dirs applied only to lower layers. Refuses to write through a
     symlink. File, directory and symlink mtimes are restored (header or PAX `mtime`; symlinks
     via `utimensat(AT_SYMLINK_NOFOLLOW)`). Owners (header or PAX `uid`/`gid`) are restored
@@ -163,7 +164,8 @@ image, unpack it, run it isolated with limits and networking.
   decoding gzip from any `io::Read` instead of an in-memory slice, and streaming each
   compressed layer blob to a staging file instead of memory, and verifying `sha512:` blob,
   manifest and `diff_id` digests as well as `sha256:` (unit-tested; no public registry seen
-  serving sha512) done; the opt-in live Docker Hub
+  serving sha512), and applying PAX global (`g`) headers to every later layer entry, done;
+  the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)
