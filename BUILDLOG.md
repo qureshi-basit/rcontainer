@@ -644,3 +644,45 @@ only when they were made. The `dev_t` encoding is checked against `/dev/null` wi
 **Next step**
 Read the CI result of the live Docker Hub pull. If it passed, mark M2 done. If not, fix what
 its error names.
+
+## 2026-12-18 — M2: Happy Eyeballs connects (the live pull "hang" was IPv6)
+
+**What changed**
+- `http::connect` now orders resolved addresses IPv6/IPv4 alternately, starting with the
+  resolver's first family (`interleave`, RFC 8305 §4). It races them (`race`): a new attempt
+  starts every 250 ms, or sooner when one fails, and the first to connect wins. Each attempt
+  keeps the 30 s connect timeout. Losing attempts finish on their own threads, and a late
+  winner is dropped with the channel.
+- 3 new unit tests: interleave order (v6-first, v4-first, one family, empty), a race that
+  reaches a loopback listener past a TEST-NET-1 blackhole in under 5 s, and a race where every
+  address refuses, which returns the last `ConnectionRefused`. No root, no network, no new
+  crates.
+- The opt-in live test (`cargo test --test live_registry -- --ignored`) now passes on this
+  machine in 9.2 s. Before the change, the same run hadn't finished after 15 minutes.
+
+**Why this step**
+The next step on record was "get the live pull to pass, then close M2". Running it again on
+this machine, the test sat at 0% CPU. `ss -tnp` showed its only socket in `SYN-SENT` to an
+IPv6 address of Docker Hub. The host has an IPv6 address but no working IPv6 route. The old
+connect loop tried each address in resolver order with the full 30 s timeout, and the
+resolver puts IPv6 first. That cost 30 s for every IPv6 address on every request (token,
+index, manifest, config, layer, CDN redirect). The earlier entry that added a DNS timeout
+blamed DNS for this "hang", but that was never confirmed, and this run shows it was the
+connects.
+
+**Gotcha worth sharing**
+`TcpStream::connect(host)` and a hand-written "try each address with a timeout" loop are
+both serial. On a machine with half-working IPv6, which is common on home networks and VPNs,
+a serial loop doesn't fail. It just gets slow: N blackholed addresses × the connect timeout,
+on every request. That looks like a hang. `curl` and browsers hide this with Happy Eyeballs.
+A small std-only version is a channel plus one thread per attempt: `recv_timeout(250ms)`
+between starts, then return the first `Ok` that arrives. Also: take the socket state from
+`ss` before you guess. "Hung with no output" had already been blamed on DNS once.
+
+**Not tested**
+A real dual-stack host where IPv6 works and IPv4 is broken. The interleave test checks that
+order, and the race doesn't depend on which family is broken. Whether the live test passes
+in CI hasn't been seen from this session.
+
+**Next step**
+Check the CI result of the live pull. If it passes, mark M2 done and start M3 (cgroups v2).

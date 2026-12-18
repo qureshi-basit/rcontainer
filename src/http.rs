@@ -251,23 +251,77 @@ where
 /// Connects to the first reachable address of `url`, with bounded name resolution, connect
 /// and idle read/write timeouts, so a blackholed registry fails instead of hanging the pull.
 fn connect(url: &Url) -> io::Result<TcpStream> {
-    let mut last = None;
-    for addr in resolve(&url.host, url.port, IO_TIMEOUT)? {
-        match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
-            Ok(tcp) => {
-                tcp.set_read_timeout(Some(IO_TIMEOUT))?;
-                tcp.set_write_timeout(Some(IO_TIMEOUT))?;
-                return Ok(tcp);
-            }
-            Err(e) => last = Some(io::Error::new(e.kind(), format!("connect {addr}: {e}"))),
-        }
-    }
-    Err(last.unwrap_or_else(|| {
-        io::Error::new(
+    let addrs = resolve(&url.host, url.port, IO_TIMEOUT)?;
+    if addrs.is_empty() {
+        return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("{}: no addresses", url.host),
-        )
-    }))
+        ));
+    }
+    let tcp = race(interleave(addrs), ATTEMPT_DELAY, IO_TIMEOUT)?;
+    tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+    tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+    Ok(tcp)
+}
+
+/// How long one connection attempt runs alone before the next address joins the race
+/// (RFC 8305 §5 recommends 250 ms).
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// Orders addresses IPv6/IPv4 alternately, starting with the resolver's first family
+/// (RFC 8305 §4), so a broken family costs one attempt delay, not one per address in it.
+fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (first, other): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6() == first_v6);
+    let (mut first, mut other) = (first.into_iter(), other.into_iter());
+    let mut out = Vec::new();
+    loop {
+        match (first.next(), other.next()) {
+            (None, None) => return out,
+            (a, b) => out.extend(a.into_iter().chain(b)),
+        }
+    }
+}
+
+/// Happy Eyeballs (RFC 8305): starts a connect to each address in turn, `delay` apart (sooner
+/// if an earlier attempt fails), and returns the first that succeeds. Trying addresses one by
+/// one, each with the full `timeout`, made a host whose IPv6 route is dead spend 30 s per
+/// blackholed address on every request.
+///
+/// Losing attempts finish on their own threads; a late winner is dropped with the channel.
+fn race(addrs: Vec<SocketAddr>, delay: Duration, timeout: Duration) -> io::Result<TcpStream> {
+    let (tx, rx) = mpsc::channel();
+    let mut last = None;
+    let mut settle = |(addr, result): (SocketAddr, io::Result<TcpStream>)| match result {
+        Ok(tcp) => Some(tcp),
+        Err(e) => {
+            last = Some(io::Error::new(e.kind(), format!("connect {addr}: {e}")));
+            None
+        }
+    };
+    for addr in addrs {
+        let tx = tx.clone();
+        thread::Builder::new()
+            .name("rcontainer-connect".into())
+            .spawn(move || {
+                // The receiver is gone once another attempt has won; nothing to do then.
+                let _ = tx.send((addr, TcpStream::connect_timeout(&addr, timeout)));
+            })?;
+        // Give this attempt its head start, cut short if any attempt finishes first.
+        if let Ok(done) = rx.recv_timeout(delay) {
+            if let Some(tcp) = settle(done) {
+                return Ok(tcp);
+            }
+        }
+    }
+    // Every attempt thread sends exactly once, so this ends when the last one finishes.
+    drop(tx);
+    for done in rx {
+        if let Some(tcp) = settle(done) {
+            return Ok(tcp);
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("connect: no attempt finished")))
 }
 
 fn get_with(url: &Url, headers: &[(&str, &str)], tls: &Arc<ClientConfig>) -> io::Result<Response> {
@@ -372,6 +426,59 @@ mod tests {
     fn resolve_returns_ip_literals_without_network() {
         let addrs = resolve("127.0.0.1", 5000, IO_TIMEOUT).unwrap();
         assert_eq!(addrs, vec!["127.0.0.1:5000".parse().unwrap()]);
+    }
+
+    #[test]
+    fn interleave_alternates_families_starting_with_the_first() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (v6a, v6b, v6c) = (
+            a("[2001:db8::1]:443"),
+            a("[2001:db8::2]:443"),
+            a("[2001:db8::3]:443"),
+        );
+        let (v4a, v4b) = (a("192.0.2.1:443"), a("192.0.2.2:443"));
+        assert_eq!(
+            interleave(vec![v6a, v6b, v6c, v4a, v4b]),
+            vec![v6a, v4a, v6b, v4b, v6c]
+        );
+        assert_eq!(
+            interleave(vec![v4a, v6a, v4b, v6b]),
+            vec![v4a, v6a, v4b, v6b]
+        );
+        assert_eq!(interleave(vec![v4b, v4a]), vec![v4b, v4a]);
+        assert_eq!(interleave(Vec::new()), Vec::<SocketAddr>::new());
+    }
+
+    #[test]
+    fn race_does_not_wait_out_a_blackholed_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = listener.local_addr().unwrap();
+        // TEST-NET-1 (RFC 5737) is never routed: the SYN is dropped, or fails at once
+        // offline. Either way the race must not sit out its 30 s timeout.
+        let dead: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let start = Instant::now();
+        let tcp = race(vec![dead, live], Duration::from_millis(50), IO_TIMEOUT).unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), live);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn race_reports_the_last_failure_when_every_address_refuses() {
+        // Bind then drop two listeners so their ports refuse connections.
+        let closed = || {
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        };
+        let (a, b) = (closed(), closed());
+        let err = race(vec![a, b], Duration::from_millis(50), IO_TIMEOUT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(err.to_string().starts_with("connect 127.0.0.1:"), "{err}");
     }
 
     fn read(raw: &str) -> io::Result<Response> {
