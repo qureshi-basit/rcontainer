@@ -4,6 +4,7 @@
 //! `docker.io/library/alpine:latest`. This is the input to the registry v2 client (M2).
 
 use std::fmt;
+use std::net::Ipv6Addr;
 
 /// Registry used when a reference does not name one.
 pub const DEFAULT_REGISTRY: &str = "docker.io";
@@ -138,28 +139,44 @@ fn validate_repository(repo: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `domain := label ('.' label)* (':' port)?`, `label := [a-zA-Z0-9] ([a-zA-Z0-9-]* [a-zA-Z0-9])?`.
+/// `domain := (label ('.' label)* | '[' ipv6 ']') (':' port)?`,
+/// `label := [a-zA-Z0-9] ([a-zA-Z0-9-]* [a-zA-Z0-9])?`.
 /// The registry becomes the host of every request URL, so nothing else may get through.
-/// Bracketed IPv6 hosts are rejected because `http::Url` cannot parse them.
 fn validate_registry(registry: &str) -> Result<(), String> {
-    let (host, port) = match registry.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (registry, None),
-    };
+    let bad = || format!("bad registry host {registry:?}");
     let label_ok = |l: &str| {
         let b = l.as_bytes();
         b.first().is_some_and(u8::is_ascii_alphanumeric)
             && b.last().is_some_and(u8::is_ascii_alphanumeric)
             && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-')
     };
+    let (host_ok, port) = match registry.strip_prefix('[') {
+        // An IPv6 literal's colons are not port separators. Parsing it as an address keeps
+        // anything but hex digits, ':' and '.' out of the brackets (no `%zone`, no names).
+        Some(v6) => {
+            let (h, rest) = v6.split_once(']').ok_or_else(bad)?;
+            let port = match rest {
+                "" => None,
+                r => Some(r.strip_prefix(':').ok_or_else(bad)?),
+            };
+            (h.parse::<Ipv6Addr>().is_ok(), port)
+        }
+        None => {
+            let (h, p) = match registry.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (registry, None),
+            };
+            (h.split('.').all(label_ok), p)
+        }
+    };
     // `u16::from_str` accepts a leading '+', so check the digits first.
     let port_ok = port.is_none_or(|p| {
         p.bytes().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0)
     });
-    if host.split('.').all(label_ok) && port_ok {
+    if host_ok && port_ok {
         Ok(())
     } else {
-        Err(format!("bad registry host {registry:?}"))
+        Err(bad())
     }
 }
 
@@ -319,9 +336,16 @@ mod tests {
             "10.0.0.1:5000",
             "Reg.IO",
             "localhost:1",
+            "[::1]",
+            "[::1]:5000",
+            "[2001:db8::7]:443",
+            "[::ffff:10.0.0.1]:5000",
         ] {
             assert_eq!(p(&format!("{good}/app")).registry, good);
         }
+        let r = p("[::1]:5000/team/app:v1");
+        assert_eq!(parts(&r), ("[::1]:5000", "team/app", Some("v1"), None));
+        assert_eq!(r.to_string(), "[::1]:5000/team/app:v1");
         for bad in [
             "bad_host.io/app",
             "-host.io/app",
@@ -334,7 +358,14 @@ mod tests {
             "host.io:65536/app",
             "host.io:+80/app",
             "host.io:80:80/app",
-            "[::1]:5000/app",
+            "::1/app",
+            "[::1/app",
+            "[::1]5000/app",
+            "[::1]:/app",
+            "[::1]:0/app",
+            "[::g]/app",
+            "[fe80::1%eth0]:5000/app",
+            "[localhost]:5000/app",
         ] {
             assert!(Reference::parse(bad).is_err(), "accepted {bad:?}");
         }

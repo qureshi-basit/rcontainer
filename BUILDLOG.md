@@ -1153,3 +1153,35 @@ and are copied for every entry, so the limit has to be on the total.
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`).
+
+## 2026-12-18 — M2: pull from bracketed IPv6 registry hosts
+
+**What changed**
+- `reference`: a registry may be a bracketed IPv6 literal with an optional port
+  (`[::1]:5000/app`), as the distribution grammar allows. The inside of the brackets must parse
+  as an `Ipv6Addr`, so zone ids (`%eth0`), names and stray characters are still refused.
+- `http::Url` parses `http://[::1]:5000/...`. It stores the host without brackets, which is the
+  form socket lookup and rustls `ServerName` want, and puts them back for the `Host` header and
+  the new `Url::host_port()`.
+- `registry`: the loopback check now goes through `Url`, so `[::1]` gets plain HTTP like
+  `localhost` and `127.0.0.1`. Relative redirects rebuild their URL with `host_port()`.
+- Tests: URL and reference grammar cases, a real `GET` over a `[::1]` socket (it skips if the
+  host has no IPv6 loopback), and a fake-registry blob fetch through a relative redirect on
+  `[::1]:5000`. fmt, clippy `-D warnings` and 87 unit tests pass.
+
+**Why this step**
+Closing M2 still waits on a human reading CI, which this run can't do. Of the `shortcut:` notes
+left, this one blocked a real setup: a local `registry:2` reached over `::1`. The reference
+parser refused the name before any request was made.
+
+**Gotcha worth sharing**
+IPv6 brackets belong to URL syntax, not to the address, and code that formats `host:port` by
+hand drops them. The old loopback check did `host.split(':').next()`, which turns `[::1]:5000`
+into `[`. That is not loopback, so a local registry would have been sent over HTTPS. The
+relative-redirect path had the same mistake: `format!("{host}:{port}")` with host `::1` gives
+`::1:5000`, which no URL parser reads back as host `::1`, port 5000. Keep the bare address in the
+struct, and add the brackets in exactly one function whenever it goes back into text.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`).

@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::auth::BearerChallenge;
@@ -56,9 +56,10 @@ impl<T: Transport> Registry<T> {
     pub fn with_transport(reference: Reference, transport: T) -> Self {
         let host = reference.api_host();
         // Docker's rule: only loopback registries are spoken to over plain HTTP by default.
-        let name = host.split(':').next().unwrap_or_default();
-        let loopback =
-            name == "localhost" || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+        // `Url` splits `[::1]:5000` correctly; an unparsable host just isn't loopback.
+        let loopback = Url::parse(&format!("http://{host}")).is_ok_and(|u| {
+            u.host == "localhost" || u.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        });
         let scheme = if loopback { "http" } else { "https" };
         Registry {
             base: format!("{scheme}://{host}"),
@@ -267,7 +268,7 @@ impl<T: Transport> Registry<T> {
                 .ok_or_else(|| invalid(format!("HTTP {} without Location", resp.status)))?;
             let next = if location.starts_with('/') {
                 let scheme = if url.https { "https" } else { "http" };
-                Url::parse(&format!("{scheme}://{}:{}{location}", url.host, url.port))
+                Url::parse(&format!("{scheme}://{}{location}", url.host_port()))
             } else {
                 Url::parse(location)
             }
@@ -407,7 +408,7 @@ mod tests {
 
     fn url_string(u: &Url) -> String {
         let scheme = if u.https { "https" } else { "http" };
-        format!("{scheme}://{}:{}{}", u.host, u.port, u.target)
+        format!("{scheme}://{}{}", u.host_port(), u.target)
     }
 
     /// A registry whose routes answer from `route(url, authorization)`, logging each request.
@@ -458,6 +459,9 @@ mod tests {
         assert_eq!(base("127.0.0.1:5000/app"), "http://127.0.0.1:5000");
         assert_eq!(base("ghcr.io/o/app"), "https://ghcr.io");
         assert_eq!(base("localhost.evil.com/app"), "https://localhost.evil.com");
+        assert_eq!(base("[::1]:5000/app"), "http://[::1]:5000");
+        assert_eq!(base("[::1]/app"), "http://[::1]");
+        assert_eq!(base("[2001:db8::1]:5000/app"), "https://[2001:db8::1]:5000");
     }
 
     #[test]
@@ -799,6 +803,32 @@ mod tests {
         });
         let err = reg.resolve().unwrap_err();
         assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn pulls_from_an_ipv6_loopback_registry() {
+        let desc = Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            digest: digest::sha256_digest(b"layer"),
+            size: 5,
+        };
+        let log = Log::default();
+        // A relative redirect must keep the brackets, or `::1` reads as host plus port.
+        let mut reg = fake("[::1]:5000/app", &log, |url, _| {
+            if url.contains("/blobs/") {
+                return resp(307, &[("Location", "/cdn/layer")], b"");
+            }
+            resp(200, &[], b"layer")
+        });
+        assert_eq!(reg.blob(&desc).unwrap(), b"layer");
+        let urls: Vec<_> = log.borrow().iter().map(|(u, _)| u.clone()).collect();
+        assert_eq!(
+            urls,
+            [
+                format!("http://[::1]:5000/v2/app/blobs/{}", desc.digest),
+                "http://[::1]:5000/cdn/layer".to_string(),
+            ]
+        );
     }
 
     #[test]

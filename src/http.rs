@@ -6,7 +6,7 @@
 //! Every request sends `Connection: close`, so there is no keep-alive state to track.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -33,7 +33,9 @@ pub struct Url {
 }
 
 impl Url {
-    /// shortcut: no userinfo, fragments or bracketed IPv6 hosts; registries don't need them.
+    /// An IPv6 host is written in brackets (`http://[::1]:5000/`) and stored without them.
+    ///
+    /// shortcut: no userinfo, fragments or IPv6 zone ids; registries don't need them.
     pub fn parse(s: &str) -> Result<Self, String> {
         let err = |why: &str| format!("bad URL {s:?}: {why}");
         let (https, rest) = if let Some(r) = s.strip_prefix("https://") {
@@ -50,14 +52,39 @@ impl Url {
             t if t.starts_with('?') => format!("/{t}"),
             t => t.to_string(),
         };
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse().map_err(|_| err("bad port"))?),
-            None => (authority, if https { 443 } else { 80 }),
+        // An IPv6 literal's own colons would otherwise be read as the port separator.
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(v6) => {
+                let (h, rest) = v6.split_once(']').ok_or_else(|| err("unclosed '['"))?;
+                h.parse::<Ipv6Addr>().map_err(|_| err("bad IPv6 host"))?;
+                let port = match rest {
+                    "" => None,
+                    r => Some(r.strip_prefix(':').ok_or_else(|| err("junk after ']'"))?),
+                };
+                (h, port)
+            }
+            None => {
+                let (h, p) = match authority.rsplit_once(':') {
+                    Some((h, p)) => (h, Some(p)),
+                    None => (authority, None),
+                };
+                let host_ok = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+                if h.is_empty() || !h.chars().all(host_ok) {
+                    return Err(err("bad host"));
+                }
+                (h, p)
+            }
         };
-        let host_ok = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
-        if host.is_empty() || !host.chars().all(host_ok) {
-            return Err(err("bad host"));
-        }
+        let port = match port {
+            Some(p) => p.parse().map_err(|_| err("bad port"))?,
+            None => {
+                if https {
+                    443
+                } else {
+                    80
+                }
+            }
+        };
         // The target goes on the request line verbatim; no whitespace or control bytes.
         if target.bytes().any(|b| b <= b' ' || b == 0x7f) || target.contains('#') {
             return Err(err("bad path"));
@@ -70,12 +97,25 @@ impl Url {
         })
     }
 
+    /// `host:port`, with an IPv6 host put back in brackets, for building another URL.
+    pub fn host_port(&self) -> String {
+        format!("{}:{}", self.bracketed_host(), self.port)
+    }
+
+    fn bracketed_host(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+
     /// `Host` header value: the port is left out when it is the scheme default.
     fn host_header(&self) -> String {
         if self.port == if self.https { 443 } else { 80 } {
-            self.host.clone()
+            self.bracketed_host()
         } else {
-            format!("{}:{}", self.host, self.port)
+            self.host_port()
         }
     }
 }
@@ -611,10 +651,47 @@ mod tests {
             "http://user@h/",
             "http://h/a b",
             "http://h/a\r\nX: y",
-            "http://[::1]/",
+            "http://::1/",
+            "http://[::1/",
+            "http://[::1]x/",
+            "http://[::1]:/",
+            "http://[localhost]/",
+            "http://[fe80::1%eth0]/",
         ] {
             assert!(Url::parse(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn parses_bracketed_ipv6_hosts() {
+        let u = Url::parse("http://[::1]:5000/v2/").unwrap();
+        assert_eq!(
+            (u.host.as_str(), u.port, u.target.as_str()),
+            ("::1", 5000, "/v2/")
+        );
+        assert_eq!(u.host_header(), "[::1]:5000");
+        assert_eq!(u.host_port(), "[::1]:5000");
+
+        let u = Url::parse("https://[2001:db8::1]?q").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("2001:db8::1", 443));
+        assert_eq!(u.host_header(), "[2001:db8::1]");
+        assert_eq!(Url::parse("http://h:8080/").unwrap().host_port(), "h:8080");
+    }
+
+    #[test]
+    fn get_over_ipv6_loopback() {
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            eprintln!("skipping: no IPv6 loopback on this host");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || serve_once(&listener.accept()?.0));
+
+        let url = Url::parse(&format!("http://[::1]:{port}/v2/")).unwrap();
+        let resp = get(&url, &[], 2).unwrap();
+        assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
+        let req = server.join().unwrap().unwrap();
+        assert!(req.starts_with(&format!("GET /v2/ HTTP/1.1\r\nHost: [::1]:{port}\r\n")));
     }
 
     #[test]
