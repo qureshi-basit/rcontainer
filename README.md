@@ -90,7 +90,8 @@ image, unpack it, run it isolated with limits and networking.
     opaque directory (`.wh..wh..opq`), normalised relative to the rootfs, rejecting `..`
     traversal.
   - `unpack` — reads an uncompressed layer tar stream (ustar, GNU long names, PAX `path`/
-    `linkpath`/`size`) onto a rootfs directory: files, dirs, symlinks, hard links and modes,
+    `linkpath`/`size`, and PAX global headers as defaults for every later entry, capped at
+    1 MiB in total) onto a rootfs directory: files, dirs, symlinks, hard links and modes,
     with whiteouts and opaque dirs applied only to lower layers. Refuses to write through a
     symlink. File, directory and symlink mtimes are restored (header or PAX `mtime`; symlinks
     via `utimensat(AT_SYMLINK_NOFOLLOW)`). Owners (header or PAX `uid`/`gid`) are restored
