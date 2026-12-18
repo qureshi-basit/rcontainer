@@ -345,16 +345,23 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
     /// A tar archive built in memory, in the ustar format `tar` and Docker write.
     #[derive(Default)]
-    struct Tar(Vec<u8>);
+    pub(crate) struct Tar(Vec<u8>);
 
     impl Tar {
-        fn entry(mut self, path: &str, kind: u8, data: &[u8], link: &str, mode: u32) -> Self {
+        pub(crate) fn entry(
+            mut self,
+            path: &str,
+            kind: u8,
+            data: &[u8],
+            link: &str,
+            mode: u32,
+        ) -> Self {
             let mut h = [0u8; BLOCK as usize];
             h[..path.len()].copy_from_slice(path.as_bytes());
             h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
@@ -370,23 +377,23 @@ mod tests {
                 .resize(self.0.len() + padding(data.len() as u64) as usize, 0);
             self
         }
-        fn dir(self, path: &str) -> Self {
+        pub(crate) fn dir(self, path: &str) -> Self {
             self.entry(path, b'5', b"", "", 0o755)
         }
-        fn file(self, path: &str, data: &str) -> Self {
+        pub(crate) fn file(self, path: &str, data: &str) -> Self {
             self.entry(path, b'0', data.as_bytes(), "", 0o644)
         }
-        fn bytes(mut self) -> Vec<u8> {
+        pub(crate) fn bytes(mut self) -> Vec<u8> {
             self.0.resize(self.0.len() + 2 * BLOCK as usize, 0);
             self.0
         }
     }
 
     /// A scratch directory under the system temp dir, removed on drop.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("rcontainer-unpack-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
