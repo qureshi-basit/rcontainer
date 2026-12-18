@@ -94,17 +94,30 @@ impl<T: Transport> Registry<T> {
     }
 
     /// Pulls the image onto `rootfs`: each layer, bottom first, is downloaded, verified,
-    /// decompressed and unpacked over the ones below it. Returns how many layers it applied.
+    /// decompressed and unpacked over the ones below it. Returns the verified image config
+    /// blob and how many layers it applied.
     ///
-    /// The digest check covers the compressed blob, before a byte of it reaches the gzip or
-    /// tar parsers. The config blob (and its uncompressed `diff_ids`) isn't fetched yet.
-    pub fn pull(&mut self, rootfs: &Path) -> io::Result<usize> {
-        let (_config, layers) = self.resolve()?;
-        for layer in &layers {
+    /// Two checks guard each layer: the compressed blob must match its manifest digest
+    /// before a byte reaches the gzip parser, and the decompressed tar must match the
+    /// config's `rootfs.diff_ids` entry before a byte reaches the filesystem.
+    pub fn pull(&mut self, rootfs: &Path) -> io::Result<(Vec<u8>, usize)> {
+        let (config_desc, layers) = self.resolve()?;
+        let config = self.blob(&config_desc)?;
+        let diff_ids = diff_ids(&config)?;
+        if diff_ids.len() != layers.len() {
+            return Err(invalid(format!(
+                "config lists {} diff_ids for {} layers",
+                diff_ids.len(),
+                layers.len()
+            )));
+        }
+        for (layer, diff_id) in layers.iter().zip(&diff_ids) {
             let tar = decompress(&layer.media_type, self.blob(layer)?)?;
+            digest::verify(diff_id, &tar)
+                .map_err(|e| invalid(format!("layer {} diff_id: {e}", layer.digest)))?;
             unpack(tar.as_slice(), rootfs)?;
         }
-        Ok(layers.len())
+        Ok((config, layers.len()))
     }
 
     /// Fetches and parses a manifest by tag or digest; a digest is checked against the body.
@@ -213,6 +226,30 @@ fn decompress(media_type: &str, blob: Vec<u8>) -> io::Result<Vec<u8>> {
             "unsupported layer media type {media_type}"
         )))
     }
+}
+
+/// The uncompressed layer digests, bottom first, from an image config's `rootfs` object.
+fn diff_ids(config: &[u8]) -> io::Result<Vec<String>> {
+    let doc = std::str::from_utf8(config)
+        .map_err(|_| invalid("image config is not UTF-8".into()))
+        .and_then(|s| Value::parse(s).map_err(invalid))?;
+    let rootfs = doc
+        .get("rootfs")
+        .ok_or_else(|| invalid("image config has no rootfs".into()))?;
+    if rootfs.get("type").and_then(Value::as_str) != Some("layers") {
+        return Err(invalid("image config rootfs.type is not \"layers\"".into()));
+    }
+    rootfs
+        .get("diff_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("image config has no rootfs.diff_ids".into()))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| invalid("diff_id is not a string".into()))
+        })
+        .collect()
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -356,23 +393,24 @@ mod tests {
         assert_eq!(auths, [false, false, true, true, true, false]);
     }
 
-    #[test]
-    fn pull_unpacks_gzip_and_plain_layers_in_order() {
-        use crate::unpack::tests::{Tar, TempDir};
-
-        let base = include_bytes!("../testdata/fixture-0.1.0.tar.gz").to_vec();
-        let upper = Tar::default()
-            .file("fixture-0.1.0/src/.wh.lib.rs", "")
-            .file("etc/motd", "pulled\n")
-            .bytes();
+    /// A local registry serving a two-layer image (gzip base, plain-tar upper) whose config
+    /// claims `diff_ids` for the uncompressed layers. Returns it with the config blob.
+    fn two_layer_registry(diff_ids: [&str; 2]) -> (Registry<impl Transport>, Vec<u8>) {
+        let [base, upper] = layer_blobs();
+        let config = format!(
+            r#"{{"architecture": "amd64", "os": "linux",
+                "rootfs": {{"type": "layers", "diff_ids": ["{}", "{}"]}}}}"#,
+            diff_ids[0], diff_ids[1]
+        )
+        .into_bytes();
         let image = format!(
             r#"{{"schemaVersion": 2, "config": {}, "layers": [{}, {}]}}"#,
-            descriptor_json("application/vnd.oci.image.config.v1+json", b"{}"),
+            descriptor_json("application/vnd.oci.image.config.v1+json", &config),
             descriptor_json("application/vnd.docker.image.rootfs.diff.tar.gzip", &base),
             descriptor_json("application/vnd.oci.image.layer.v1.tar", &upper),
         );
-        let blobs = [base, upper];
-        let mut reg = fake("localhost:5000/app:1", &Log::default(), |url, _| {
+        let blobs = [config.clone(), base, upper];
+        let reg = fake("localhost:5000/app:1", &Log::default(), move |url, _| {
             if url.ends_with("/manifests/1") {
                 return resp(200, &[], image.as_bytes());
             }
@@ -384,9 +422,69 @@ mod tests {
                 None => resp(404, &[], b""),
             }
         });
+        (reg, config)
+    }
 
+    /// The layer blobs `two_layer_registry` serves: a gzipped base, and a plain tar that
+    /// whites out one base file and adds another.
+    fn layer_blobs() -> [Vec<u8>; 2] {
+        let base = include_bytes!("../testdata/fixture-0.1.0.tar.gz").to_vec();
+        let upper = crate::unpack::tests::Tar::default()
+            .file("fixture-0.1.0/src/.wh.lib.rs", "")
+            .file("etc/motd", "pulled\n")
+            .bytes();
+        [base, upper]
+    }
+
+    /// The true diff_ids of `layer_blobs`: digests of the uncompressed tars.
+    fn true_diff_ids() -> [String; 2] {
+        let [base, upper] = layer_blobs();
+        [
+            digest::sha256_digest(&gzip::gunzip(base.as_slice()).unwrap()),
+            digest::sha256_digest(&upper),
+        ]
+    }
+
+    #[test]
+    fn pull_checks_diff_ids_before_touching_the_rootfs() {
+        use crate::unpack::tests::TempDir;
+
+        let ids = true_diff_ids();
+        // The compressed blob is the one the manifest names, but the config says it should
+        // decompress to something else: a mismatched or tampered config.
+        let (mut reg, _) = two_layer_registry([&ids[1], &ids[1]]);
+        let tmp = TempDir::new("pull-diffid");
+        let err = reg.pull(&tmp.0).unwrap_err();
+        assert!(err.to_string().contains("diff_id"), "{err}");
+        assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn diff_ids_requires_a_layers_rootfs() {
+        let ok = br#"{"rootfs": {"type": "layers", "diff_ids": ["sha256:a", "sha256:b"]}}"#;
+        assert_eq!(diff_ids(ok).unwrap(), ["sha256:a", "sha256:b"]);
+        for bad in [
+            &br#"{}"#[..],
+            br#"{"rootfs": {"diff_ids": []}}"#,
+            br#"{"rootfs": {"type": "layers"}}"#,
+            br#"{"rootfs": {"type": "layers", "diff_ids": [1]}}"#,
+            b"\xff",
+        ] {
+            assert_eq!(
+                diff_ids(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn pull_unpacks_gzip_and_plain_layers_in_order() {
+        use crate::unpack::tests::TempDir;
+
+        let ids = true_diff_ids();
+        let (mut reg, config) = two_layer_registry([&ids[0], &ids[1]]);
         let tmp = TempDir::new("pull");
-        assert_eq!(reg.pull(&tmp.0).unwrap(), 2);
+        assert_eq!(reg.pull(&tmp.0).unwrap(), (config, 2));
         let pkg = tmp.0.join("fixture-0.1.0");
         assert!(pkg.join("Cargo.toml").is_file(), "base layer unpacked");
         assert!(

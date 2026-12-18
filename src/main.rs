@@ -76,8 +76,9 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     }
 }
 
-/// Pulls `image` into `dest`, which must be missing or empty so layers never land on top
-/// of unrelated files.
+/// Pulls `image` into `dest` as `dest/rootfs/` plus the image config in `dest/image.json`
+/// (kept out of the rootfs so the container can't see or edit it). `dest` must be missing
+/// or empty so layers never land on top of unrelated files.
 fn pull(image: Reference, dest: &Path) -> std::io::Result<()> {
     if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
         return Err(std::io::Error::other(format!(
@@ -85,10 +86,13 @@ fn pull(image: Reference, dest: &Path) -> std::io::Result<()> {
             dest.display()
         )));
     }
-    std::fs::create_dir_all(dest)?;
+    let rootfs = dest.join("rootfs");
+    std::fs::create_dir_all(&rootfs)?;
     let name = image.to_string();
-    let layers = Registry::new(image).pull(dest)?;
-    println!("pulled {name} ({layers} layers) into {}", dest.display());
+    let (config, layers) = Registry::new(image).pull(&rootfs)?;
+    // Written last, so its presence marks a complete pull.
+    std::fs::write(dest.join("image.json"), config)?;
+    println!("pulled {name} ({layers} layers) into {}", rootfs.display());
     Ok(())
 }
 

@@ -372,3 +372,37 @@ still unverified.
 Run `rcontainer pull alpine:3.21` on a machine with network access to confirm the live
 path, then save the image config (`Cmd`, `Env`, `WorkingDir`) next to the rootfs so `run`
 can default to it.
+
+## 2026-12-18 — M2: save the image config and check layer diff_ids
+
+**What changed**
+- `Registry::pull` now downloads the image config blob (size + digest checked like any blob),
+  reads `rootfs.diff_ids` from it, and checks each layer *after* decompression against its
+  `diff_id` before unpacking. It returns the config bytes along with the layer count.
+- `rcontainer pull <image> <dir>` now writes `<dir>/rootfs/` and `<dir>/image.json`. The
+  config stays outside the rootfs so the container can't see or change it, and it is
+  written last, so a present `image.json` means the pull finished.
+- 2 new tests (60 in total): a config whose `diff_id` doesn't match the decompressed layer
+  is refused with the rootfs still empty, and malformed `rootfs` objects are rejected. The
+  two-layer pull test now serves a real config.
+
+**Why this step**
+`run` needs the image's `Cmd`, `Env` and `WorkingDir`, and those live only in the config.
+Fetching it also closes a gap: until now nothing checked what the gzip decoder *produced*.
+
+**Gotcha worth sharing**
+An OCI image has two digests per layer. The manifest's `digest` covers the compressed blob,
+and the config's `diff_id` covers the uncompressed tar. Only the first one stops a bad
+download. The second is what the image ID is actually built from, and it is the only check
+that covers the decompressor's output. A registry can recompress a layer (a different gzip
+level gives different bytes and a different blob digest) and the image is still the same
+image, because the diff_ids didn't change. Checking only the blob digest trusts that your
+gunzip is correct. Checking the diff_id proves it, on every pull.
+
+**Not tested**
+A live registry pull, same as before.
+
+**Next step**
+Run `rcontainer pull alpine:3.21` on a machine with network access to confirm the live
+path, and close M2 if it works. M5 can then turn `image.json`'s `Cmd`/`Env`/`WorkingDir`
+into `run` defaults.
