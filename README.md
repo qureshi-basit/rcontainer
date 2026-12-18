@@ -32,7 +32,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
-  layer tarballs into a temp directory. They do not
+  layer tarballs into a temp directory (including file and directory mtimes). They do not
   need root, network access or namespaces, and run in CI on every push.
 
 What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
@@ -74,7 +74,8 @@ image, unpack it, run it isolated with limits and networking.
   - `unpack` — reads an uncompressed layer tar stream (ustar, GNU long names, PAX `path`/
     `linkpath`/`size`) onto a rootfs directory: files, dirs, symlinks, hard links and modes,
     with whiteouts and opaque dirs applied only to lower layers. Refuses to write through a
-    symlink. Not yet: ownership, mtimes, xattrs, device nodes.
+    symlink. File and directory mtimes are restored (header or PAX `mtime`). Not yet:
+    ownership, symlink mtimes, xattrs, device nodes.
   - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
     `unpack`. Buffers the whole layer in memory for now.
@@ -110,7 +111,8 @@ image, unpack it, run it isolated with limits and networking.
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
-  `diff_id` checks done; a check against a live registry next)
+  `diff_id` checks, and restoring file/dir mtimes done; a check against a live registry
+  next)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)

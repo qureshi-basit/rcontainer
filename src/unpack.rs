@@ -14,6 +14,7 @@ use std::io::{self, Read};
 use std::mem;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 const BLOCK: u64 = 512;
 /// Upper bound for PAX and GNU long-name payloads, which are read into memory.
@@ -22,16 +23,18 @@ const MAX_META: u64 = 1 << 20;
 /// Unpacks an uncompressed layer tar stream onto `rootfs`, applying whiteouts and opaque
 /// directories to what lower layers left there.
 ///
-/// Ownership, timestamps and xattrs are not restored, and device nodes and FIFOs are skipped:
-/// all of those need root. An entry that would be written through a symlink is rejected
+/// File and directory mtimes are restored (from the header or a PAX `mtime` record); symlink
+/// mtimes are not, since std has no `lutimes`. Ownership and xattrs are not restored, and
+/// device nodes and FIFOs are skipped: all of those need root. An entry that would be written through a symlink is rejected
 /// rather than resolved, so a hostile layer can't plant `x -> /` and then write `x/etc/...`.
 pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
     let mut pending = Pending::default();
     // Paths (and their ancestors) this layer created. Whiteouts and opaque markers only hide
     // lower layers, never the layer's own entries, whatever order the tar lists them in.
     let mut written = HashSet::new();
-    // Directory modes are applied last, so a read-only directory can still be filled.
-    let mut dir_modes = Vec::new();
+    // Directory modes and mtimes are applied last, so a read-only directory can still be
+    // filled and adding its children doesn't move the mtime again.
+    let mut dirs = Vec::new();
 
     loop {
         let mut block = [0u8; BLOCK as usize];
@@ -69,10 +72,11 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
                         let item = Item {
                             kind: header.kind,
                             mode: header.mode,
+                            mtime: time(pending.mtime.unwrap_or(header.mtime))?,
                             size,
                             link: &link,
                         };
-                        let consumed = extract(&mut layer, rootfs, &rel, item, &mut dir_modes)?;
+                        let consumed = extract(&mut layer, rootfs, &rel, item, &mut dirs)?;
                         written.extend(rel.ancestors().map(Path::to_path_buf));
                         consumed
                     }
@@ -82,7 +86,9 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
         }
     }
 
-    for (dir, mode) in dir_modes {
+    for (dir, mode, mtime) in dirs {
+        // Time first: a mode like 0o000 would stop us opening the directory.
+        File::open(&dir)?.set_modified(mtime)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
     }
     Ok(())
@@ -94,6 +100,7 @@ struct Header {
     link: String,
     mode: u32,
     size: u64,
+    mtime: u64,
     kind: u8,
 }
 
@@ -128,6 +135,7 @@ impl Header {
             link: text(&b[157..257])?,
             mode: (number(&b[100..108])? & 0o7777) as u32,
             size: number(&b[124..136])?,
+            mtime: number(&b[136..148])?,
             kind: b[156],
         })
     }
@@ -139,6 +147,7 @@ struct Pending {
     path: Option<String>,
     link: Option<String>,
     size: Option<u64>,
+    mtime: Option<u64>,
 }
 
 impl Pending {
@@ -159,6 +168,9 @@ impl Pending {
                 b"path" => self.path = Some(value()?),
                 b"linkpath" => self.link = Some(value()?),
                 b"size" => self.size = Some(value()?.parse().map_err(|_| bad())?),
+                // "<secs>[.<frac>]": the fraction is dropped, and a pre-1970 (negative) time
+                // falls back to the header's field.
+                b"mtime" => self.mtime = value()?.split('.').next().and_then(|s| s.parse().ok()),
                 _ => {}
             }
             data = &data[len..];
@@ -171,6 +183,7 @@ impl Pending {
 struct Item<'a> {
     kind: u8,
     mode: u32,
+    mtime: SystemTime,
     size: u64,
     link: &'a str,
 }
@@ -182,7 +195,7 @@ fn extract(
     rootfs: &Path,
     rel: &Path,
     item: Item,
-    dir_modes: &mut Vec<(PathBuf, u32)>,
+    dirs: &mut Vec<(PathBuf, u32, SystemTime)>,
 ) -> io::Result<u64> {
     let is_dir = item.kind == b'5';
     if rel.as_os_str().is_empty() {
@@ -215,7 +228,7 @@ fn extract(
             if !existing_dir {
                 fs::create_dir(&dest)?;
             }
-            dir_modes.push((dest, item.mode));
+            dirs.push((dest, item.mode, item.mtime));
             Ok(0)
         }
         b'2' => symlink(item.link, &dest).map(|()| 0),
@@ -231,6 +244,7 @@ fn extract(
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             file.set_permissions(fs::Permissions::from_mode(item.mode))?;
+            file.set_modified(item.mtime)?;
             Ok(item.size)
         }
     }
@@ -309,6 +323,13 @@ fn skip(layer: &mut impl Read, n: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Seconds since the epoch as a `SystemTime`, refusing values it can't represent.
+fn time(secs: u64) -> io::Result<SystemTime> {
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(secs))
+        .ok_or_else(|| invalid("tar mtime out of range"))
+}
+
 /// Tar pads every entry's data to a whole number of 512-byte blocks.
 fn padding(size: u64) -> u64 {
     (BLOCK - size % BLOCK) % BLOCK
@@ -355,17 +376,30 @@ pub(crate) mod tests {
 
     impl Tar {
         pub(crate) fn entry(
-            mut self,
+            self,
             path: &str,
             kind: u8,
             data: &[u8],
             link: &str,
             mode: u32,
         ) -> Self {
+            self.entry_at(path, kind, data, link, mode, 0)
+        }
+        /// Like `entry`, with an mtime in seconds since the epoch.
+        pub(crate) fn entry_at(
+            mut self,
+            path: &str,
+            kind: u8,
+            data: &[u8],
+            link: &str,
+            mode: u32,
+            mtime: u64,
+        ) -> Self {
             let mut h = [0u8; BLOCK as usize];
             h[..path.len()].copy_from_slice(path.as_bytes());
             h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
             h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            h[136..148].copy_from_slice(format!("{mtime:011o}\0").as_bytes());
             h[156] = kind;
             h[157..157 + link.len()].copy_from_slice(link.as_bytes());
             h[257..265].copy_from_slice(b"ustar\x0000");
@@ -555,6 +589,33 @@ pub(crate) mod tests {
         let whole = Tar::default().file("f", "data\n").bytes();
         assert!(unpack(&whole[..BLOCK as usize + 2], &tmp.0).is_err());
         assert!(unpack(&whole[..BLOCK as usize * 2], &tmp.0).is_err()); // no end marker
+    }
+
+    #[test]
+    fn restores_file_and_directory_mtimes() {
+        let tmp = TempDir::new("mtime");
+        let root = &tmp.0;
+        let layer = Tar::default()
+            .entry_at("srv/", b'5', b"", "", 0o555, 1_000)
+            // Written after its (read-only) parent dir, which must keep its own mtime.
+            .entry_at("srv/app.py", b'0', b"print(1)\n", "", 0o644, 2_000)
+            .entry("pax", b'x', b"16 mtime=3000.5\n", "", 0o644)
+            .entry_at("srv/data", b'0', b"x", "", 0o644, 4_000)
+            .bytes();
+        unpack(layer.as_slice(), root).unwrap();
+
+        let mtime = |p: &str| fs::metadata(root.join(p)).unwrap().mtime();
+        assert_eq!(mtime("srv"), 1_000);
+        assert_eq!(mtime("srv/app.py"), 2_000);
+        assert_eq!(mtime("srv/data"), 3_000, "PAX mtime overrides the header");
+        assert_eq!(
+            fs::metadata(root.join("srv")).unwrap().mode() & 0o7777,
+            0o555
+        );
+        // TempDir's drop can't empty a read-only dir.
+        fs::set_permissions(root.join("srv"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(time(u64::MAX).is_err());
     }
 
     #[test]
