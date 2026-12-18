@@ -1301,3 +1301,38 @@ nothing.
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`). Smaller M2 leftover:
 exchanging `identitytoken`s for registry tokens.
+
+## 2026-12-18 — M2: trade OAuth identity tokens for pull tokens
+
+**What changed**
+- `auth::Login` is either `Basic(base64 user:password)` or `IdentityToken(refresh token)`.
+  `docker_config_auth` returns `auths.<host>.identitytoken` when there is one (Docker writes a
+  user-only `auth` beside it), and a credential helper's `<token>` username now yields an
+  identity token instead of an anonymous pull.
+- `Registry::fetch_token` trades an identity token for a pull token with the distribution
+  spec's OAuth2 flow: `POST <realm>` with a form body (`grant_type=refresh_token`, `service`,
+  `client_id`, `scope`, `refresh_token`) and reads `access_token` from the reply. The token
+  never goes to the registry, never over plain http off loopback, and a redirected `POST` is
+  an error instead of being followed.
+- `http::write_request` and the `Transport` closure take an optional body (a body makes it a
+  `POST` with `Content-Length`); `http::get_to` became `http::request_to`.
+- New tests: the config and helper parsing, the encoded form, the full 401 -> `POST` ->
+  `Bearer` exchange against a fake token server, and refusals for plain-http realms,
+  redirects and `Basic`-only registries. fmt, clippy `-D warnings` and 98 unit tests pass.
+  No real OAuth token server was tried.
+
+**Why this step**
+It was the M2 leftover the last entry named. Before this, anyone whose `docker login` stored
+an identity token (Docker Desktop's browser SSO, some cloud registries' helpers) had their
+private pulls silently made anonymous, so they failed with a bare 401.
+
+**Gotcha worth sharing**
+The same token endpoint does two different things depending on the method. `GET /token?scope=...`
+with `Authorization: Basic` is the old password flow. An identity token instead goes in a
+form-encoded `POST` body, with `grant_type=refresh_token` and a required `client_id`, and the
+answer comes back as `access_token`, not `token`. Docker also writes `"auth": base64("user:")`
+next to the `identitytoken`, so a reader that only looks at `auth` sends an empty password.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`).

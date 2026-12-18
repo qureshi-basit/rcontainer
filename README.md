@@ -36,9 +36,12 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   sent over plain HTTP, except to a loopback host. Logins kept in a credential helper
   (`credHelpers.<host>`, else `credsStore`) are read by running
   `docker-credential-<name> get`; if that program isn't installed, `pull` warns and stays
-  anonymous. OAuth identity tokens aren't exchanged yet, so those pulls stay anonymous too.
+  anonymous. An OAuth identity token (an `auths.<host>.identitytoken` entry, or a helper
+  reply with username `<token>`) is traded for a pull token with an OAuth2 `refresh_token`
+  `POST` to the token endpoint. It is never sent to the registry itself, never over plain
+  HTTP to a non-loopback host, and never along a redirect.
   Tested against a fake registry and fake helper scripts only, not a real private
-  repository, a real htpasswd `registry:2` or a real helper.
+  repository, a real htpasswd `registry:2`, a real helper or a real OAuth token server.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, Docker credential-helper lookup (fake helper scripts), JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 and SHA-512 blob digests (FIPS 180-4 vectors, and
@@ -46,7 +49,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP (IPv4 and
   `[::1]`) and HTTPS servers, refusing untrusted or misnamed certificates, giving up on a hung name
   lookup, and connecting past a blackholed address without waiting out its timeout), the
-  registry pull flow against a scripted fake registry (token, logged-in token, `Basic`-only login, expired-token refresh, index, redirects, and a
+  registry pull flow against a scripted fake registry (token, logged-in token, identity-token exchange, `Basic`-only login, expired-token refresh, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`, and a ~300 KB stream of
@@ -61,8 +64,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   alongside `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`; any of
   them failing fails the build.
 
-What it does **not** do yet: no use of the image config by `run`, no OAuth identity-token
-logins, no cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
+What it does **not** do yet: no use of the image config by `run`, no cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
 networking namespace, no `pivot_root` (chroot only, so not a hard security boundary),
 no OCI spec. Linux only.
 
@@ -183,7 +185,8 @@ image, unpack it, run it isolated with limits and networking.
   pulling from bracketed IPv6 registry hosts (`[::1]:5000/app`, plain HTTP on loopback),
   and pulling private images with `docker login`'s saved credentials, including from
   registries that only ask for HTTP `Basic` (both fake-registry tested), and reading logins
-  from Docker credential helpers (tested with fake helper scripts), done;
+  from Docker credential helpers (tested with fake helper scripts), and trading OAuth
+  identity tokens for pull tokens (fake token server only), done;
   the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and

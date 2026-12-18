@@ -7,27 +7,42 @@
 use crate::json::Value;
 use crate::reference::{Reference, DEFAULT_REGISTRY};
 
-/// The credentials `docker login` saved for `registry` in Docker's `config.json`: the base64
-/// `user:password` from `auths.<registry>.auth`, which is already what follows
-/// `Authorization: Basic `. `None` when the file has no entry for it.
+/// A saved registry login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Login {
+    /// Base64 `user:password`, which is already what follows `Authorization: Basic `.
+    Basic(String),
+    /// An OAuth2 refresh token (`docker login` against an OAuth identity provider). It is
+    /// exchanged for a pull token at the token endpoint and never sent to the registry.
+    IdentityToken(String),
+}
+
+/// The login `docker login` saved for `registry` in Docker's `config.json`: the
+/// `auths.<registry>.identitytoken` if there is one, else the base64 `user:password` from
+/// `auths.<registry>.auth`. `None` when the file has no entry for it.
 ///
 /// Keys may be URLs (`https://index.docker.io/v1/` is Docker Hub's); like Docker, only their
 /// host part is compared.
 ///
 /// Logins kept in a credential helper are read by [`docker_credential_helper`] and
 /// [`credential_helper_get`]; this only reads inline entries.
-///
-/// shortcut: an `identitytoken` (OAuth refresh) entry pulls anonymously. Exchange it at the
-/// token endpoint if users need those.
-pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<String>, String> {
+pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<Login>, String> {
     let doc = Value::parse(config)?;
     let Some(Value::Object(auths)) = doc.get("auths") else {
         return Ok(None);
     };
     for (key, entry) in auths {
+        if config_host(key) != registry {
+            continue;
+        }
+        // Docker writes `auth` as `user:` beside an identity token; the token is the login.
+        let token = entry.get("identitytoken").and_then(Value::as_str);
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            return Ok(Some(Login::IdentityToken(token.to_string())));
+        }
         // A login kept in a credential helper leaves an empty `auth` behind.
         let auth = entry.get("auth").and_then(Value::as_str).unwrap_or("");
-        if config_host(key) != registry || auth.is_empty() {
+        if auth.is_empty() {
             continue;
         }
         // It goes into a header verbatim, so it must be plain base64.
@@ -37,7 +52,7 @@ pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<String>
         {
             return Err(format!("auths.{key}.auth is not base64"));
         }
-        return Ok(Some(auth.to_string()));
+        return Ok(Some(Login::Basic(auth.to_string())));
     }
     Ok(None)
 }
@@ -96,13 +111,12 @@ pub fn helper_server_url(registry: &str) -> &str {
 }
 
 /// Runs `<program> get` with `server_url` on stdin (the docker-credential-helpers protocol)
-/// and returns the login as base64 `user:secret`, ready for `Authorization: Basic `.
-/// `Ok(None)` when the helper has no login for it. A missing program is an
-/// `io::ErrorKind::NotFound` error, so callers can fall back to pulling anonymously.
+/// and returns the login. `Ok(None)` when the helper has no login for it. A missing program
+/// is an `io::ErrorKind::NotFound` error, so callers can fall back to pulling anonymously.
 pub fn credential_helper_get(
     program: &std::ffi::OsStr,
     server_url: &str,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<Option<Login>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -135,11 +149,9 @@ pub fn credential_helper_get(
     helper_output_auth(&stdout).map_err(|e| std::io::Error::other(format!("{name} get: {e}")))
 }
 
-/// Turns a helper's `{"Username": ..., "Secret": ...}` reply into base64 `user:secret`.
-///
-/// shortcut: a `<token>` username means `Secret` is an OAuth identity token, which needs a
-/// token-endpoint exchange we don't do yet; those pull anonymously.
-fn helper_output_auth(output: &str) -> Result<Option<String>, String> {
+/// Turns a helper's `{"Username": ..., "Secret": ...}` reply into a login: base64
+/// `user:secret`, or an identity token when the username is Docker's `<token>` marker.
+fn helper_output_auth(output: &str) -> Result<Option<Login>, String> {
     let doc = Value::parse(output.trim())?;
     let field = |k| {
         doc.get(k)
@@ -147,10 +159,11 @@ fn helper_output_auth(output: &str) -> Result<Option<String>, String> {
             .ok_or(format!("no {k} string in the reply"))
     };
     let (user, secret) = (field("Username")?, field("Secret")?);
-    if user == "<token>" || secret.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(base64(format!("{user}:{secret}").as_bytes())))
+    Ok(match (user, secret) {
+        (_, "") => None,
+        ("<token>", token) => Some(Login::IdentityToken(token.to_string())),
+        (user, secret) => Some(Login::Basic(base64(format!("{user}:{secret}").as_bytes()))),
+    })
 }
 
 /// Standard, padded base64 (RFC 4648 §4).
@@ -265,6 +278,26 @@ impl BearerChallenge {
         query.push(format!("scope={}", encode(&scope)));
         let sep = if self.realm.contains('?') { '&' } else { '?' };
         format!("{}{sep}{}", self.realm, query.join("&"))
+    }
+
+    /// `application/x-www-form-urlencoded` body that trades an identity (refresh) token for a
+    /// pull token: `POST` it to `realm` (the distribution spec's OAuth2 token endpoint).
+    pub fn refresh_form(&self, reference: &Reference, refresh_token: &str) -> String {
+        let scope = format!("repository:{}:pull", reference.repository);
+        let mut form = vec![("grant_type", "refresh_token")];
+        if let Some(service) = &self.service {
+            form.push(("service", service));
+        }
+        // The spec requires a client_id; it only identifies the client in the server's logs.
+        form.extend([
+            ("client_id", "rcontainer"),
+            ("scope", &scope),
+            ("refresh_token", refresh_token),
+        ]);
+        form.iter()
+            .map(|(k, v)| format!("{k}={}", encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
     }
 }
 
@@ -395,7 +428,10 @@ mod tests {
             },
             "credsStore": "desktop"
         }"#;
-        let auth = |r: &str| docker_config_auth(config, r).unwrap();
+        let auth = |r: &str| match docker_config_auth(config, r).unwrap() {
+            Some(Login::Basic(b)) => Some(b),
+            other => other.map(|l| panic!("{l:?}")),
+        };
         assert_eq!(auth(DEFAULT_REGISTRY).as_deref(), Some("aHViOnB3"));
         assert_eq!(auth("ghcr.io").as_deref(), Some("Z2g6cHc="));
         assert_eq!(auth("localhost:5000").as_deref(), Some("bG9jYWw6cHc="));
@@ -413,6 +449,35 @@ mod tests {
         let bad = r#"{"auths": {"ghcr.io": {"auth": "eDp5\r\nX-Evil: 1"}}}"#;
         assert!(docker_config_auth(bad, "ghcr.io").is_err());
         assert!(docker_config_auth("not json", "ghcr.io").is_err());
+    }
+
+    #[test]
+    fn identity_tokens_beat_the_user_only_auth_beside_them() {
+        let config = r#"{"auths": {
+            "ghcr.io": {"auth": "dTo=", "identitytoken": "refresh/abc"},
+            "quay.io": {"auth": "dTpw", "identitytoken": ""}
+        }}"#;
+        assert_eq!(
+            docker_config_auth(config, "ghcr.io").unwrap(),
+            Some(Login::IdentityToken("refresh/abc".into()))
+        );
+        assert_eq!(
+            docker_config_auth(config, "quay.io").unwrap(),
+            Some(Login::Basic("dTpw".into()))
+        );
+    }
+
+    #[test]
+    fn refresh_form_encodes_every_field() {
+        let image = Reference::parse("ghcr.io/a/b:1").unwrap();
+        let c = parse(r#"Bearer realm="https://ghcr.io/token",service="ghcr.io""#);
+        assert_eq!(
+            c.refresh_form(&image, "r&t=1 +"),
+            "grant_type=refresh_token&service=ghcr.io&client_id=rcontainer\
+             &scope=repository%3Aa%2Fb%3Apull&refresh_token=r%26t%3D1%20%2B"
+        );
+        let no_service = parse(r#"Bearer realm="https://r/t""#);
+        assert!(!no_service.refresh_form(&image, "x").contains("service="));
     }
 
     #[test]
@@ -479,7 +544,7 @@ mod tests {
 read url; printf '{"ServerURL":"%s","Username":"%s","Secret":"pw"}' "$url" "$url""#,
         );
         let got = credential_helper_get(ok.as_os_str(), "ghcr.io").unwrap();
-        assert_eq!(got, Some(base64(b"ghcr.io:pw")));
+        assert_eq!(got, Some(Login::Basic(base64(b"ghcr.io:pw"))));
 
         let missing = script(
             "missing",
@@ -493,7 +558,10 @@ read url; printf '{"ServerURL":"%s","Username":"%s","Secret":"pw"}' "$url" "$url
             "token",
             r#"echo '{"ServerURL":"x","Username":"<token>","Secret":"refresh"}'"#,
         );
-        assert_eq!(credential_helper_get(token.as_os_str(), "x").unwrap(), None);
+        assert_eq!(
+            credential_helper_get(token.as_os_str(), "x").unwrap(),
+            Some(Login::IdentityToken("refresh".into()))
+        );
 
         let broken = script("broken", "echo 'keychain locked'; exit 1");
         let err = credential_helper_get(broken.as_os_str(), "x").unwrap_err();
