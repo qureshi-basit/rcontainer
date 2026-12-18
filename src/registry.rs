@@ -1,6 +1,6 @@
 //! Registry v2 fetch flow (M2): tag -> (index ->) image manifest -> verified blobs.
 //!
-//! Requests go through a transport function (`http::get` by default), so the whole flow,
+//! Requests go through a transport function (`http::request_to` by default), so the whole flow,
 //! including the anonymous token dance and blob redirects, is tested without a network.
 
 use std::fs::{self, File};
@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use crate::auth::{BearerChallenge, Challenge};
+use crate::auth::{BearerChallenge, Challenge, Login};
 use crate::digest::{self, Digest};
 use crate::gzip;
 use crate::http::{self, Response, Url};
@@ -17,17 +17,22 @@ use crate::manifest::{self, Descriptor, Manifest};
 use crate::reference::Reference;
 use crate::unpack::unpack;
 
-/// Sends one `GET` with the given headers. A 2xx body streams into the writer, refused once it
-/// runs past the given byte count; any other status's body is returned in the response (see
+/// Sends one request with the given headers: a `GET`, or a `POST` of the body when there is
+/// one. A 2xx response body streams into the writer, refused once it runs past the given byte
+/// count; any other status's body is returned in the response (see
 /// [`http::read_response_to`]).
 pub trait Transport:
-    FnMut(&Url, &[(&str, &str)], u64, &mut dyn Write) -> io::Result<Response>
+    FnMut(&Url, &[(&str, &str)], Option<&[u8]>, u64, &mut dyn Write) -> io::Result<Response>
 {
 }
-impl<F: FnMut(&Url, &[(&str, &str)], u64, &mut dyn Write) -> io::Result<Response>> Transport for F {}
+impl<F> Transport for F where
+    F: FnMut(&Url, &[(&str, &str)], Option<&[u8]>, u64, &mut dyn Write) -> io::Result<Response>
+{
+}
 
-/// The real transport, `http::get_to`.
-pub type HttpGet = fn(&Url, &[(&str, &str)], u64, &mut dyn Write) -> io::Result<Response>;
+/// The real transport, `http::request_to`.
+pub type HttpTransport =
+    fn(&Url, &[(&str, &str)], Option<&[u8]>, u64, &mut dyn Write) -> io::Result<Response>;
 
 /// Blob `GET`s usually redirect once to a CDN; more than this is a loop.
 const MAX_REDIRECTS: usize = 5;
@@ -45,15 +50,15 @@ pub struct Registry<T> {
     transport: T,
     /// `Bearer <token>` or `Basic <credentials>`, sent with every API request once set.
     authorization: Option<String>,
-    /// Base64 `user:password` for the token endpoint, or for the registry itself when it asks
-    /// for `Basic` (see [`crate::auth::docker_config_auth`]).
-    credentials: Option<String>,
+    /// The saved login, for the token endpoint (or for the registry itself when it asks for
+    /// `Basic`); see [`crate::auth::docker_config_auth`].
+    credentials: Option<Login>,
 }
 
-impl Registry<HttpGet> {
-    /// A session that talks to the real registry with `http::get_to`.
+impl Registry<HttpTransport> {
+    /// A session that talks to the real registry with `http::request_to`.
     pub fn new(reference: Reference) -> Self {
-        Self::with_transport(reference, http::get_to)
+        Self::with_transport(reference, http::request_to)
     }
 }
 
@@ -73,10 +78,10 @@ impl<T: Transport> Registry<T> {
         }
     }
 
-    /// Logs in with these credentials (base64 `user:password`) so private repositories can be
-    /// pulled: at the token endpoint, or at the registry itself if it only speaks `Basic`.
-    pub fn with_credentials(mut self, basic: Option<String>) -> Self {
-        self.credentials = basic;
+    /// Logs in with this saved login so private repositories can be pulled: at the token
+    /// endpoint, or at the registry itself if it only speaks `Basic`.
+    pub fn with_credentials(mut self, login: Option<Login>) -> Self {
+        self.credentials = login;
         self
     }
 
@@ -203,7 +208,7 @@ impl<T: Transport> Registry<T> {
     ) -> io::Result<()> {
         let url = format!("{}{path}", self.base);
         let auth = self.authorization.clone();
-        let mut resp = self.send(&url, accept, auth.as_deref(), max_body, sink)?;
+        let mut resp = self.send(&url, accept, auth.as_deref(), None, max_body, sink)?;
         if resp.status == 401 {
             // Repeated headers mean the same as one comma-joined list (RFC 7230 §3.2.2), and a
             // registry may send `Basic` and `Bearer` challenges separately.
@@ -219,12 +224,16 @@ impl<T: Transport> Registry<T> {
             let auth = match Challenge::parse(&challenges.join(", ")).map_err(invalid)? {
                 Challenge::Bearer(c) => format!("Bearer {}", self.fetch_token(&c)?),
                 Challenge::Basic => self.basic(&url)?.ok_or_else(|| {
+                    let why = match self.credentials {
+                        Some(Login::IdentityToken(_)) => "the saved login is an identity token",
+                        _ => "run `docker login`",
+                    };
                     io::Error::other(format!(
-                        "GET {url}: registry wants a login (HTTP Basic); run `docker login`"
+                        "GET {url}: registry wants a user and password (HTTP Basic); {why}"
                     ))
                 })?,
             };
-            resp = self.send(&url, accept, Some(&auth), max_body, sink)?;
+            resp = self.send(&url, accept, Some(&auth), None, max_body, sink)?;
             self.authorization = Some(auth);
         }
         // Another 2xx (say 206) may already have streamed into `sink`; the caller discards it.
@@ -234,32 +243,37 @@ impl<T: Transport> Registry<T> {
         Ok(())
     }
 
-    /// `Basic <credentials>` for a request to `url`, or `None` without credentials. Refused
-    /// when `url` is plain http to a non-loopback host: the password must not cross the
-    /// network in clear, wherever the registry points us.
+    /// `Basic <credentials>` for a request to `url`, or `None` without a user and password.
     fn basic(&self, url: &str) -> io::Result<Option<String>> {
-        let Some(c) = &self.credentials else {
+        let Some(Login::Basic(c)) = &self.credentials else {
             return Ok(None);
         };
-        let parsed = Url::parse(url).map_err(invalid)?;
-        if !parsed.https && !is_loopback(&parsed) {
-            return Err(invalid(format!(
-                "refusing to send credentials over plain http to {url}"
-            )));
-        }
+        refuse_cleartext(url)?;
         Ok(Some(format!("Basic {c}")))
     }
 
-    /// Gets a pull token from the challenge's realm: anonymous, or logged in with
-    /// `credentials`. A stale token is never sent here.
+    /// Gets a pull token from the challenge's realm. With an identity token that is a `POST`
+    /// of the OAuth2 refresh grant; otherwise a `GET`, anonymous or with `Basic` credentials.
+    /// A stale token is never sent here.
     fn fetch_token(&mut self, challenge: &BearerChallenge) -> io::Result<String> {
-        let url = challenge.token_url(&self.reference);
-        let basic = self.basic(&url)?;
+        let (url, basic, form) = match &self.credentials {
+            Some(Login::IdentityToken(token)) => {
+                refuse_cleartext(&challenge.realm)?;
+                let form = challenge.refresh_form(&self.reference, token);
+                (challenge.realm.clone(), None, Some(form))
+            }
+            _ => {
+                let url = challenge.token_url(&self.reference);
+                let basic = self.basic(&url)?;
+                (url, basic, None)
+            }
+        };
         let mut body = Vec::new();
         let resp = self.send(
             &url,
             "application/json",
             basic.as_deref(),
+            form.as_deref().map(str::as_bytes),
             MAX_DOCUMENT,
             &mut body,
         )?;
@@ -282,12 +296,14 @@ impl<T: Transport> Registry<T> {
 
     /// One request, following redirects. `auth` (an `Authorization` value) is only sent to
     /// the first URL's origin: a CDN that a blob redirects to must not see it (S3 even
-    /// rejects the extra header).
+    /// rejects the extra header). A `form` body makes it a `POST`, which is never redirected,
+    /// since the body holds a secret.
     fn send(
         &mut self,
         url: &str,
         accept: &str,
         auth: Option<&str>,
+        form: Option<&[u8]>,
         max_body: u64,
         sink: &mut dyn Write,
     ) -> io::Result<Response> {
@@ -299,10 +315,19 @@ impl<T: Transport> Registry<T> {
             if let Some(auth) = auth.filter(|_| same_origin) {
                 headers.push(("Authorization", auth));
             }
+            if form.is_some() {
+                headers.push(("Content-Type", "application/x-www-form-urlencoded"));
+            }
             // Only a 2xx body reaches `sink`, so redirects leave it untouched.
-            let resp = (self.transport)(&url, &headers, max_body, sink)?;
+            let resp = (self.transport)(&url, &headers, form, max_body, sink)?;
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
+            }
+            if form.is_some() {
+                return Err(invalid(format!(
+                    "POST {}: refusing to follow HTTP {}",
+                    url.target, resp.status
+                )));
             }
             let location = resp
                 .header("Location")
@@ -323,6 +348,18 @@ impl<T: Transport> Registry<T> {
         }
         Err(invalid(format!("more than {MAX_REDIRECTS} redirects")))
     }
+}
+
+/// Refuses a secret (password or identity token) for plain http to a non-loopback `url`: it
+/// must not cross the network in clear, wherever the registry points us.
+fn refuse_cleartext(url: &str) -> io::Result<()> {
+    let parsed = Url::parse(url).map_err(invalid)?;
+    if !parsed.https && !is_loopback(&parsed) {
+        return Err(invalid(format!(
+            "refusing to send credentials over plain http to {url}"
+        )));
+    }
+    Ok(())
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -465,25 +502,28 @@ mod tests {
         route: impl Fn(&str, Option<&str>) -> io::Result<Response>,
     ) -> Registry<impl Transport> {
         let seen = log.clone();
-        let transport =
-            move |url: &Url, headers: &[(&str, &str)], max_body: u64, sink: &mut dyn Write| {
-                let auth = headers
-                    .iter()
-                    .find(|(n, _)| *n == "Authorization")
-                    .map(|(_, v)| v.to_string());
-                let url = url_string(url);
-                let r = route(&url, auth.as_deref()).and_then(|r| {
-                    let mut raw = format!("HTTP/1.1 {} X\r\n", r.status);
-                    for (name, value) in &r.headers {
-                        raw.push_str(&format!("{name}: {value}\r\n"));
-                    }
-                    raw.push_str(&format!("Content-Length: {}\r\n\r\n", r.body.len()));
-                    let raw = [raw.as_bytes(), &r.body].concat();
-                    http::read_response_to(&raw[..], max_body, sink)
-                });
-                seen.borrow_mut().push((url, auth));
-                r
-            };
+        let transport = move |url: &Url,
+                              headers: &[(&str, &str)],
+                              _: Option<&[u8]>,
+                              max_body: u64,
+                              sink: &mut dyn Write| {
+            let auth = headers
+                .iter()
+                .find(|(n, _)| *n == "Authorization")
+                .map(|(_, v)| v.to_string());
+            let url = url_string(url);
+            let r = route(&url, auth.as_deref()).and_then(|r| {
+                let mut raw = format!("HTTP/1.1 {} X\r\n", r.status);
+                for (name, value) in &r.headers {
+                    raw.push_str(&format!("{name}: {value}\r\n"));
+                }
+                raw.push_str(&format!("Content-Length: {}\r\n\r\n", r.body.len()));
+                let raw = [raw.as_bytes(), &r.body].concat();
+                http::read_response_to(&raw[..], max_body, sink)
+            });
+            seen.borrow_mut().push((url, auth));
+            r
+        };
         let reference = Reference::parse(reference).unwrap();
         Registry::with_transport(reference, transport)
     }
@@ -714,12 +754,16 @@ mod tests {
         let mut transport = reg.transport;
         let mut reg = Registry::with_transport(
             reg.reference,
-            move |url: &Url, h: &[(&str, &str)], max: u64, sink: &mut dyn Write| {
+            move |url: &Url,
+                  h: &[(&str, &str)],
+                  body: Option<&[u8]>,
+                  max: u64,
+                  sink: &mut dyn Write| {
                 if url.target.ends_with(&base_digest) {
                     sink.write_all(&forged)?;
                     return resp(200, &[], b"");
                 }
-                transport(url, h, max, sink)
+                transport(url, h, body, max, sink)
             },
         );
         let tmp = TempDir::new("pull-tampered");
@@ -921,7 +965,7 @@ mod tests {
     #[test]
     fn logs_in_to_the_token_endpoint_with_saved_credentials() {
         // "u:p" in base64, as `docker login` saves it.
-        let creds = Some("dTpw".to_string());
+        let creds = Some(Login::Basic("dTpw".into()));
         let log = Log::default();
         let mut reg = fake("registry.example/private/app", &log, |url, auth| {
             if url.starts_with("https://auth.example:443/token?") {
@@ -984,6 +1028,94 @@ mod tests {
     }
 
     #[test]
+    fn trades_an_identity_token_for_a_pull_token() {
+        // ACR after `az acr login`: the refresh token is POSTed to the realm and never
+        // reaches the registry itself.
+        type Seen = Vec<(String, Option<String>, Option<String>, Option<String>)>;
+        let seen: Rc<RefCell<Seen>> = Rc::default();
+        let log = seen.clone();
+        let token = Some(Login::IdentityToken("eyJ.r+f/=".into()));
+        let transport = move |url: &Url,
+                              h: &[(&str, &str)],
+                              body: Option<&[u8]>,
+                              _: u64,
+                              sink: &mut dyn Write| {
+            let header = |n| h.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+            let body = body.map(|b| String::from_utf8(b.to_vec()).unwrap());
+            let auth = header("Authorization");
+            let entry = (url_string(url), auth.clone(), header("Content-Type"), body);
+            log.borrow_mut().push(entry.clone());
+            if url.target == "/oauth2/token" {
+                sink.write_all(br#"{"refresh_token": "new", "access_token": "acc"}"#)?;
+                return resp(200, &[], b"");
+            }
+            if auth.as_deref() == Some("Bearer acc") {
+                sink.write_all(b"ok")?;
+                return resp(200, &[], b"");
+            }
+            let challenge =
+                r#"Bearer realm="https://me.azurecr.io/oauth2/token",service="me.azurecr.io""#;
+            resp(401, &[("WWW-Authenticate", challenge)], b"")
+        };
+        let reference = Reference::parse("me.azurecr.io/team/app:1").unwrap();
+        let mut reg =
+            Registry::with_transport(reference, transport).with_credentials(token.clone());
+        assert_eq!(reg.document("/v2/x", "*/*").unwrap(), b"ok");
+        let form = "grant_type=refresh_token&client_id=rcontainer&service=me.azurecr.io\
+                    &scope=repository%3Ateam%2Fapp%3Apull&refresh_token=eyJ.r%2Bf%2F%3D";
+        let api = "https://me.azurecr.io:443/v2/x".to_string();
+        assert_eq!(
+            *seen.borrow(),
+            [
+                (api.clone(), None, None, None),
+                (
+                    "https://me.azurecr.io:443/oauth2/token".into(),
+                    None,
+                    Some("application/x-www-form-urlencoded".into()),
+                    Some(form.into()),
+                ),
+                (api, Some("Bearer acc".into()), None, None),
+            ]
+        );
+
+        // A plain-http realm on another host never sees the token.
+        let log = Log::default();
+        let cleartext = (
+            "WWW-Authenticate",
+            r#"Bearer realm="http://auth.example/t""#,
+        );
+        let mut reg = fake("registry.example/app", &log, |_, _| {
+            resp(401, &[cleartext], b"")
+        })
+        .with_credentials(token.clone());
+        let err = reg.document("/v2/x", "*/*").unwrap_err().to_string();
+        assert!(err.contains("plain http"), "{err}");
+        assert_eq!(log.borrow().len(), 1, "no token request was sent");
+
+        // A redirected POST is not followed: the body would carry the token elsewhere.
+        let log = Log::default();
+        let mut reg = fake("registry.example/app", &log, |url, _| {
+            if url.contains("/token") {
+                return resp(307, &[("Location", "https://evil.example/t")], b"");
+            }
+            let challenge = r#"Bearer realm="https://registry.example/token""#;
+            resp(401, &[("WWW-Authenticate", challenge)], b"")
+        })
+        .with_credentials(token.clone());
+        let err = reg.document("/v2/x", "*/*").unwrap_err().to_string();
+        assert!(err.contains("refusing to follow HTTP 307"), "{err}");
+        assert!(log.borrow().iter().all(|(u, _)| !u.contains("evil")));
+
+        // A Basic-only registry can't use it, and says why.
+        let mut reg = fake("registry.example/app", &Log::default(), |_, _| {
+            resp(401, &[("WWW-Authenticate", r#"Basic realm="R""#)], b"")
+        })
+        .with_credentials(token);
+        let err = reg.document("/v2/x", "*/*").unwrap_err().to_string();
+        assert!(err.contains("identity token"), "{err}");
+    }
+
+    #[test]
     fn logs_in_to_a_basic_only_registry() {
         // `registry:2` with htpasswd: no token server, the login goes to the registry itself.
         let basic_registry = |url: &str, auth: Option<&str>| {
@@ -995,7 +1127,7 @@ mod tests {
         };
         let log = Log::default();
         let mut reg = fake("registry.example/app", &log, basic_registry)
-            .with_credentials(Some("dTpw".into()));
+            .with_credentials(Some(Login::Basic("dTpw".into())));
         assert_eq!(reg.document("/v2/a", "*/*").unwrap(), b"ok");
         // The next request sends the login up front instead of waiting for another 401.
         assert_eq!(reg.document("/v2/b", "*/*").unwrap(), b"ok");
@@ -1011,15 +1143,15 @@ mod tests {
         // A wrong password is retried once, not forever.
         let log = Log::default();
         let mut reg = fake("registry.example/app", &log, basic_registry)
-            .with_credentials(Some("bm86cGU=".into()));
+            .with_credentials(Some(Login::Basic("bm86cGU=".into())));
         let err = reg.document("/v2/a", "*/*").unwrap_err().to_string();
         assert!(err.ends_with("HTTP 401"), "{err}");
         assert_eq!(log.borrow().len(), 2);
 
         // A loopback registry may take the login over plain http.
         let log = Log::default();
-        let mut reg =
-            fake("localhost:5000/app", &log, basic_registry).with_credentials(Some("dTpw".into()));
+        let mut reg = fake("localhost:5000/app", &log, basic_registry)
+            .with_credentials(Some(Login::Basic("dTpw".into())));
         assert_eq!(reg.document("/v2/a", "*/*").unwrap(), b"ok");
         assert!(log.borrow()[1].0.starts_with("http://localhost:5000/"));
     }
