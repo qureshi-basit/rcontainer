@@ -34,10 +34,13 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   entry), `pull` sends it to the registry's token endpoint, or, when the registry only
   asks for HTTP `Basic` (`registry:2` with htpasswd), to the registry itself. It is never
   sent over plain HTTP, except to a loopback host. Logins kept in a credential helper
-  (`credsStore`/`credHelpers`) aren't read, and those pulls stay anonymous. Tested against
-  a fake registry only, not a real private repository or a real htpasswd `registry:2`.
+  (`credHelpers.<host>`, else `credsStore`) are read by running
+  `docker-credential-<name> get`; if that program isn't installed, `pull` warns and stays
+  anonymous. OAuth identity tokens aren't exchanged yet, so those pulls stay anonymous too.
+  Tested against a fake registry and fake helper scripts only, not a real private
+  repository, a real htpasswd `registry:2` or a real helper.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
-  registry auth-challenge parsing, JSON and image index/manifest parsing, layer
+  registry auth-challenge parsing, Docker credential-helper lookup (fake helper scripts), JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 and SHA-512 blob digests (FIPS 180-4 vectors, and
   `sha256sum` for SHA-256),
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP (IPv4 and
@@ -58,9 +61,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   alongside `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`; any of
   them failing fails the build.
 
-What it does **not** do yet: no use of the image config by `run`, no Docker credential
-helpers, no
-cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
+What it does **not** do yet: no use of the image config by `run`, no OAuth identity-token
+logins, no cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
 networking namespace, no `pivot_root` (chroot only, so not a hard security boundary),
 no OCI spec. Linux only.
 
@@ -96,7 +98,8 @@ image, unpack it, run it isolated with limits and networking.
   - `auth` — reads a registry's `WWW-Authenticate` header(s) into a `Challenge`: the
     `Bearer realm=...,service=...` one if present, else `Basic`. It also builds the
     pull-token URL for a `Reference`; `docker_config_auth` reads the base64 login that
-    `docker login` saved for a registry in Docker's `config.json`.
+    `docker login` saved for a registry in Docker's `config.json`, and
+    `docker_credential_helper`/`credential_helper_get` ask the credential helper it names.
   - `layer` — classifies each layer-tarball path as extract, whiteout (`.wh.<name>`) or
     opaque directory (`.wh..wh..opq`), normalised relative to the rootfs, rejecting `..`
     traversal.
@@ -179,7 +182,8 @@ image, unpack it, run it isolated with limits and networking.
   serving sha512), and applying PAX global (`g`) headers to every later layer entry, and
   pulling from bracketed IPv6 registry hosts (`[::1]:5000/app`, plain HTTP on loopback),
   and pulling private images with `docker login`'s saved credentials, including from
-  registries that only ask for HTTP `Basic` (both fake-registry tested), done;
+  registries that only ask for HTTP `Basic` (both fake-registry tested), and reading logins
+  from Docker credential helpers (tested with fake helper scripts), done;
   the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
