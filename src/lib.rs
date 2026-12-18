@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod digest;
 pub mod gzip;
+pub mod http;
 pub mod json;
 pub mod layer;
 pub mod manifest;

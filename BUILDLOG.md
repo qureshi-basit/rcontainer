@@ -222,3 +222,41 @@ catches the matching bug in buffering.
 **Next step**
 The HTTPS client (first crate) and `rcontainer pull <ref> <dir>`: index -> manifest -> for each
 layer, download into a `Sha256`, `verify`, `gunzip`, `unpack`.
+
+## 2026-12-18 — M2: std-only HTTP/1.1 client for the registry API
+
+**What changed**
+- New `src/http.rs` (about 220 lines without tests, std only): `Url::parse` splits
+  `http(s)://host[:port]/path?query`, `write_request` writes a `GET` with `Host`, `User-Agent`,
+  `Connection: close` and caller headers, and `read_response` reads the status, headers and a
+  `chunked`, `Content-Length` or read-to-EOF body.
+- The message layer works over any `Read`/`Write`, so a TLS stream can be dropped in later.
+  `get` uses a plain `TcpStream` for now, which is enough for a local `registry:2` on
+  `http://localhost:5000`. `https://` returns `ErrorKind::Unsupported` instead of silently
+  falling back to plain text.
+- Hostile-server guards: the header section is capped at 64 KiB, CR/LF in header values is
+  refused (the bearer token comes from the registry), and an unknown `Transfer-Encoding` or a
+  short body is an error. `Transfer-Encoding` wins over `Content-Length`, and 1xx/204/304 have
+  no body (RFC 9112 §6.3).
+- 7 new tests, 48 in total. One is a real `GET` against a one-shot `TcpListener` on
+  `127.0.0.1:0`, so it uses actual sockets with no network access. Still no crates.
+
+**Why this step**
+Every remaining M2 piece is a request: `/v2/` ping, the 401 challenge, the token, the manifest
+and the blobs. The cargo registry cache on this machine is still empty, so `ureq`/`rustls`
+can't be built offline. HTTP/1.1 framing is small and fully specified, but TLS isn't, so
+I split the two. The registry flow can now be written and tested against plain HTTP, and TLS
+becomes a transport swap rather than a rewrite.
+
+**Gotcha worth sharing**
+Never size a buffer from `Content-Length`. The server picks that number, so
+`Vec::with_capacity(len)` or `vec![0; len]` with `Content-Length: 99999999999` doesn't return
+an error: allocation failure aborts the whole Rust process. `reader.take(len).read_to_end(&mut
+body)` grows the buffer only as bytes actually arrive. Comparing `body.len()` to `len`
+afterwards still catches a server that hangs up early.
+
+**Next step**
+The registry fetch flow on top of `http::get`: `GET` the manifest with `manifest::ACCEPT`. On a
+401, parse `WWW-Authenticate` with `BearerChallenge`, fetch `token_url`, read `token` from the
+JSON and retry with `Authorization: Bearer`. Test it with a loopback fake registry. Then
+`pull`, and TLS as the first crate once one can be built.
