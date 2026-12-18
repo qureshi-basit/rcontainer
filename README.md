@@ -14,8 +14,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   - as root, or rootless via a **user namespace** mapping your uid/gid to 0 (needs
     unprivileged user namespaces enabled on the host).
 - The container's exit code is passed through.
-- Unit tests cover argument parsing and the `Spec` struct. They do not need root and do
-  not create namespaces.
+- Unit tests cover argument parsing, the `Spec` struct and image-reference parsing. They
+  do not need root, network access or namespaces, and run in CI on every push.
 
 What it does **not** do yet: no images (you supply an unpacked rootfs directory), no
 cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
@@ -39,13 +39,18 @@ image, unpack it, run it isolated with limits and networking.
   2. write uid/gid maps when rootless, make `/` mount propagation private,
   3. spawn the command; in the child (`pre_exec`) set hostname, `chroot`, `chdir("/")`,
      mount `proc`. The child is PID 1 of the new PID namespace.
+- `src/lib.rs` — pure, root-free logic, unit-tested on its own:
+  - `reference` — parses Docker-style image references (`alpine` ->
+    `docker.io/library/alpine:latest`; `localhost:5000/app@sha256:...`). Library only: the
+    CLI has no `pull` command yet.
 - No crates: the few syscalls are declared in an `extern "C"` block against the libc std
   already links.
 
 ## Milestones
 
-- **M1 — run in namespaces + chroot (done, not yet compiled here: cargo was not installed when this was written)**
-- M2 — OCI image pull/unpack (registry v2 API, layer tarballs, whiteouts)
+- **M1 — run in namespaces + chroot (done)**
+- M2 — OCI image pull/unpack (registry v2 API, layer tarballs, whiteouts) (in progress:
+  image-reference parsing done)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
 - M5 — OCI runtime-spec compliance (`config.json`, `create/start/state/kill/delete`)
