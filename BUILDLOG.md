@@ -686,3 +686,41 @@ in CI hasn't been seen from this session.
 
 **Next step**
 Check the CI result of the live pull. If it passes, mark M2 done and start M3 (cgroups v2).
+
+## 2026-12-18 — M2: refresh expired pull tokens
+
+**What changed**
+- `Registry::get` used to fetch a token only on the *first* 401 (`self.token.is_none()`). Now
+  any 401 gets a fresh token and one retry, so a token that expires partway through a pull is
+  replaced instead of failing the pull with `HTTP 401`. It still retries only once per
+  request, so a registry that keeps refusing gives an error instead of a loop.
+- The stale token is cleared before the token request. `send` attaches the current token to
+  any request on the same origin as the URL it was given, so without the clear the old
+  registry token would have been sent to the auth server.
+- New unit test `replaces_an_expired_token_and_retries_once`: a fake registry accepts only the
+  newest token. The test expires `t1` between requests, then makes the registry refuse
+  everything. It checks the token is replaced (`t2`), exactly one token fetch happens per
+  request, and the token server never receives an `Authorization` header. Removing the clear
+  line makes the test fail, which was checked.
+
+**Why this step**
+M2's only open item is seeing the live pull pass in CI, and that result isn't visible from
+this session. Reading the fetch flow for what a *slow* pull would hit turned up this bug.
+Docker Hub's anonymous tokens come with `"expires_in": 300`, and a large image on a slow
+link takes longer than five minutes to download. Every later blob request would get a 401,
+and the old code treated "already have a token" as "give up".
+
+**Gotcha worth sharing**
+"Fetch a token on the first 401" is the usual first version of a registry client, and it passes
+every quick test because a test pull finishes in seconds. The token's lifetime is a
+*time* limit, so the bug only shows up on big images or slow links. Fixing it has a catch of
+its own: if your request helper attaches the current token to any request on the same origin
+as its URL, a naive refresh sends the expired registry token to the auth server.
+Clear it first.
+
+**Not tested**
+A real token expiring against Docker Hub. The fake registry models expiry as "this token is no
+longer accepted", which is what the registry's 401 + `WWW-Authenticate` response looks like.
+
+**Next step**
+Check the CI result of the live pull. If it passes, mark M2 done and start M3 (cgroups v2).
