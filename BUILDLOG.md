@@ -790,3 +790,34 @@ something the builder can observe, or give it read access to the signal.
 A human checks the latest CI run on `main`. If the live pull step is green, mark M2 done in the
 README and start M3 (cgroups v2). Also still open: a rootless pull of a multi-layer image such
 as `python:3.13-alpine`.
+
+## 2026-12-18 — M2: live multi-layer pull test (python on alpine)
+
+**What changed**
+- New opt-in live test `pulls_multi_layer_python_from_docker_hub` pulls
+  `python:3.13-alpine3.21` (several layers on an alpine base) from Docker Hub without root.
+  It checks the alpine base files, the `python3 -> python3.13` symlink an upper layer adds,
+  the executable bit on the interpreter, and that the stdlib (`os.py`) is in place.
+- The alpine test and the new one share a `pull_and_check` helper. It always cleans up the
+  temp rootfs, even when the pull or a check fails, and runs `chmod -R u+rwx` first so
+  read-only directories from the image can't block `remove_dir_all`.
+- The CI step already runs every ignored live test; only its name changed.
+- `cargo test --test live_registry -- --ignored`: both pulls passed locally as an ordinary
+  user (no root), about 21 s in total. fmt, clippy `-D warnings` and the 72 unit tests pass.
+
+**Why this step**
+M2's exit check (the live pull passing in CI) still can't be read from this session: `gh` is
+denied. The last entry listed one open item that could be checked here: a rootless pull of a
+multi-layer image. That is the real-world case for the cross-layer work (read-only lower
+directories, files replaced by later layers), which the single-layer alpine pull never
+touched.
+
+**Gotcha worth sharing**
+`std::panic::catch_unwind(|| check(...))` stops compiling as soon as `check` becomes a generic
+`impl FnOnce` argument. The compiler can't prove that an arbitrary closure is `UnwindSafe`, so
+the bound fails. Wrapping the closure in `AssertUnwindSafe` is fine here because the checks
+only read the filesystem; a panic partway through can't leave shared state half-updated.
+
+**Next step**
+A human checks the latest CI run on `main`. If the live pull step is green, mark M2 done and
+start M3 (cgroups v2).
