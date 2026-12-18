@@ -1323,8 +1323,8 @@ exchanging `identitytoken`s for registry tokens.
 
 **Why this step**
 It was the M2 leftover the last entry named. Before this, anyone whose `docker login` stored
-an identity token (Docker Desktop's browser SSO, some cloud registries' helpers) had their
-private pulls silently made anonymous, so they failed with a bare 401.
+an identity token (inline or via a credential helper) had their private pulls silently made
+anonymous, so they failed with a bare 401.
 
 **Gotcha worth sharing**
 The same token endpoint does two different things depending on the method. `GET /token?scope=...`
