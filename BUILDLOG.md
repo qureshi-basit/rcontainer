@@ -156,3 +156,38 @@ gives BFINAL=1, BTYPE=01, and then the bits `10011` that start the code for `h`.
 Parse the image index/manifest JSON (pick `linux/amd64`, list layer digests and media types),
 then the HTTPS client to fetch them. `gunzip` buffers whole layers in memory. A streaming
 reader with a 32 KiB window is the upgrade if big images need it.
+
+## 2026-12-18 — M2: parse image indexes and manifests
+
+**What changed**
+- New `src/json.rs`: a strict RFC 8259 reader into a `Value` tree (about 230 lines without
+  tests, std only). It handles escapes and UTF-16 surrogate pairs, rejects leading zeros,
+  trailing commas, raw control characters and lone surrogates, and caps nesting at 64 so a
+  hostile registry can't overflow the stack.
+- New `src/manifest.rs`: `Manifest::parse` reads an OCI or Docker v2 index (per-platform
+  entries; `select("linux", "arm64")`) or an image manifest (config + layers, bottom first).
+  The kind comes from `mediaType`, or from the document's shape when OCI leaves that out.
+  Schema 1 and unknown media types are rejected.
+- Every descriptor digest goes through the same `validate_digest` as image references. The
+  digest will become a URL path and a file name, so `sha256:../../etc/passwd` fails here.
+- `manifest::ACCEPT` (the header the fetch must send) and `host_architecture()` (Rust's
+  `x86_64` is OCI's `amd64`). 9 new tests, 37 in total. Still no crates.
+
+**Why this step**
+The previous entry named this as next. It connects a `Reference` to the blobs `gunzip` and
+`unpack` already handle. Only the HTTP transport is still missing. The cargo registry cache
+is still empty here, so `serde_json` couldn't be built offline. A read-only JSON parser is
+small and fully specified, so writing one is reasonable.
+
+**Gotcha worth sharing**
+Store JSON numbers as their literal text, not as `f64`. A layer `size` is a `u64`, and an
+`f64` silently rounds anything above 2^53: `9007199254740993` comes back as `...992`, and a
+size check against the downloaded blob would then fail for no visible reason. Keeping the
+text and calling `str::parse::<u64>()` when it's needed is exact. It also rejects `-1`,
+`1.5` and `1e3` as sizes without any extra code.
+
+**Next step**
+The HTTPS client (the first crate) and `rcontainer pull <ref> <dir>`: fetch the index with
+`ACCEPT`, pick `linux`/`host_architecture()`, fetch the manifest, then for each layer
+download the blob, check its sha256, `gunzip` it and `unpack` it. Verifying the sha256
+needs a hash, either written by hand like DEFLATE or taken from a crate.
