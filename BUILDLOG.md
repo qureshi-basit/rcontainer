@@ -1301,3 +1301,39 @@ nothing.
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`). Smaller M2 leftover:
 exchanging `identitytoken`s for registry tokens.
+
+## 2026-12-18 — M2: trade OAuth identity tokens for pull tokens
+
+**What changed**
+- New `auth::Login` (`Basic(user:password)` or `IdentityToken`). `docker_config_auth` now
+  reads `auths.<host>.identitytoken` (preferred over `auth`, as Docker does), and a credential
+  helper's `<token>` username becomes an identity token instead of an anonymous pull.
+- `BearerChallenge::refresh_form` builds the OAuth2 refresh grant from Docker's token spec
+  (`grant_type=refresh_token`, `client_id`, `service`, pull `scope`, `refresh_token`), sharing
+  the parameter code with `token_url`.
+- `http::write_request`/`request_to` (was `get_to`) send a `POST` when given a body, and the
+  registry `Transport` carries that body. `fetch_token` posts the form to the realm when the
+  login is an identity token. The token is refused over plain HTTP to a non-loopback host, a
+  redirected `POST` is never followed, and a `Basic`-only registry says the login is an
+  identity token rather than "run docker login".
+- New tests: the `POST` wire format, config and helper identity tokens, the exact form body,
+  and a fake ACR-style exchange (realm POST, then `Bearer`; no token on cleartext or 307).
+  fmt, clippy `-D warnings` and 102 unit tests pass. No real Azure or other OAuth registry
+  was used.
+
+**Why this step**
+M2 still waits on a human seeing CI green on `main`, and the last entry named identity tokens
+as the remaining `pull` gap. `az acr login` saves exactly this kind of login, so Azure
+Container Registry pulls fell back to anonymous and failed on private repositories.
+
+**Gotcha worth sharing**
+The identity-token exchange goes to the *same* realm URL as the anonymous token `GET`; only the
+method changes the protocol. `GET realm?scope=...` is Docker's token flow, while `POST realm`
+with a form body is OAuth2, and it needs `client_id` even though nothing checks its value.
+Redirects are the other trap: a 307 or 308 tells the client to resend the same body to the new
+`Location`, so following one blindly hands your refresh token to whatever host the redirect
+names. A `POST` carrying a secret should stop at the first 3xx.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`).
