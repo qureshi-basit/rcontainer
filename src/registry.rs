@@ -3,12 +3,13 @@
 //! Requests go through a transport function (`http::get` by default), so the whole flow,
 //! including the anonymous token dance and blob redirects, is tested without a network.
 
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Seek, Write};
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::auth::BearerChallenge;
-use crate::digest;
+use crate::digest::{self, Sha256};
 use crate::gzip;
 use crate::http::{self, Response, Url};
 use crate::json::Value;
@@ -99,7 +100,11 @@ impl<T: Transport> Registry<T> {
     ///
     /// Two checks guard each layer: the compressed blob must match its manifest digest
     /// before a byte reaches the gzip parser, and the decompressed tar must match the
-    /// config's `rootfs.diff_ids` entry before a byte reaches the filesystem.
+    /// config's `rootfs.diff_ids` entry before a byte reaches the rootfs.
+    ///
+    /// The decompressed tar is hashed as it is written to a staging file beside the rootfs
+    /// (`<rootfs>.layer.tar`, removed afterwards), not held in memory: layers often unpack
+    /// to several times their compressed size. Not in `/tmp`, which is often RAM-backed.
     pub fn pull(&mut self, rootfs: &Path) -> io::Result<(Vec<u8>, usize)> {
         let (config_desc, layers) = self.resolve()?;
         let config = self.blob(&config_desc)?;
@@ -111,11 +116,25 @@ impl<T: Transport> Registry<T> {
                 layers.len()
             )));
         }
+        let staged = Staged(staging_path(rootfs));
         for (layer, diff_id) in layers.iter().zip(&diff_ids) {
-            let tar = decompress(&layer.media_type, self.blob(layer)?)?;
-            digest::verify(diff_id, &tar)
+            let blob = self.blob(layer)?;
+            let mut tar = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&staged.0)?;
+            let mut hashing = Hashing {
+                out: &mut tar,
+                hash: Sha256::new(),
+            };
+            decompress(&layer.media_type, &blob, &mut hashing)?;
+            drop(blob);
+            digest::verify_hash(diff_id, hashing.hash)
                 .map_err(|e| invalid(format!("layer {} diff_id: {e}", layer.digest)))?;
-            unpack(tar.as_slice(), rootfs)?;
+            tar.rewind()?;
+            unpack(BufReader::new(tar), rootfs)?;
         }
         Ok((config, layers.len()))
     }
@@ -220,13 +239,48 @@ impl<T: Transport> Registry<T> {
     }
 }
 
-/// Turns a layer blob into a tar stream according to its media type: OCI `...tar` and
-/// `...tar+gzip`, and Docker's `...diff.tar.gzip`. zstd layers are refused for now.
-fn decompress(media_type: &str, blob: Vec<u8>) -> io::Result<Vec<u8>> {
+/// Where `pull` stages a layer's tar: `<rootfs>.layer.tar`, on the same disk as the rootfs.
+fn staging_path(rootfs: &Path) -> PathBuf {
+    let mut name = rootfs.as_os_str().to_owned();
+    name.push(".layer.tar");
+    PathBuf::from(name)
+}
+
+/// A staged layer file, removed when dropped, so a failed pull doesn't leave it behind.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Missing is fine: the image may have had no layers.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// A writer that hashes everything it passes on to `out`.
+struct Hashing<W> {
+    out: W,
+    hash: Sha256,
+}
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.out.write(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Writes a layer blob to `out` as a tar stream according to its media type: OCI `...tar`
+/// and `...tar+gzip`, and Docker's `...diff.tar.gzip`. zstd layers are refused for now.
+fn decompress(media_type: &str, blob: &[u8], out: &mut impl Write) -> io::Result<()> {
     if media_type.ends_with("+gzip") || media_type.ends_with(".tar.gzip") {
-        gzip::gunzip(blob.as_slice())
+        gzip::gunzip_to(blob, out).map(drop)
     } else if media_type.ends_with(".tar") {
-        Ok(blob)
+        out.write_all(blob)
     } else {
         Err(invalid(format!(
             "unsupported layer media type {media_type}"
@@ -507,6 +561,7 @@ mod tests {
         let err = reg.pull(&tmp.0).unwrap_err();
         assert!(err.to_string().contains("diff_id"), "{err}");
         assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 0);
+        assert!(!staging_path(&tmp.0).exists(), "staged tar left behind");
     }
 
     #[test]
@@ -535,6 +590,7 @@ mod tests {
         let (mut reg, config) = two_layer_registry([&ids[0], &ids[1]]);
         let tmp = TempDir::new("pull");
         assert_eq!(reg.pull(&tmp.0).unwrap(), (config, 2));
+        assert!(!staging_path(&tmp.0).exists(), "staged tar left behind");
         let pkg = tmp.0.join("fixture-0.1.0");
         assert!(pkg.join("Cargo.toml").is_file(), "base layer unpacked");
         assert!(
@@ -549,13 +605,17 @@ mod tests {
 
     #[test]
     fn decompress_picks_codec_from_media_type() {
-        let tar = b"raw tar".to_vec();
-        let plain = decompress("application/vnd.oci.image.layer.v1.tar", tar.clone());
+        let run = |media_type: &str, blob: &[u8]| {
+            let mut out = Vec::new();
+            decompress(media_type, blob, &mut out).map(|()| out)
+        };
+        let tar = b"raw tar";
+        let plain = run("application/vnd.oci.image.layer.v1.tar", tar);
         assert_eq!(plain.unwrap(), tar);
-        let err = decompress("application/vnd.oci.image.layer.v1.tar+zstd", tar).unwrap_err();
+        let err = run("application/vnd.oci.image.layer.v1.tar+zstd", tar).unwrap_err();
         assert!(err.to_string().contains("unsupported"));
         // Not gzip despite the media type: gunzip's own header check catches it.
-        assert!(decompress("application/vnd.oci.image.layer.v1.tar+gzip", b"x".to_vec()).is_err());
+        assert!(run("application/vnd.oci.image.layer.v1.tar+gzip", b"x").is_err());
     }
 
     #[test]

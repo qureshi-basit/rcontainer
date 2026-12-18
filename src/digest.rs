@@ -151,13 +151,20 @@ pub fn sha256_digest(data: &[u8]) -> String {
 /// shortcut: sha512 digests parse elsewhere but are refused here; add SHA-512 if a registry
 /// ever serves one (Docker Hub, GHCR and Quay all use sha256).
 pub fn verify(expected: &str, data: &[u8]) -> Result<(), String> {
+    let mut hash = Sha256::new();
+    hash.update(data);
+    verify_hash(expected, hash)
+}
+
+/// Like [`verify`], for data already fed through `hash` (e.g. while it streamed to disk).
+pub fn verify_hash(expected: &str, hash: Sha256) -> Result<(), String> {
     validate_digest(expected)?;
     if !expected.starts_with("sha256:") {
         return Err(format!(
             "cannot verify {expected:?}: only sha256 is supported"
         ));
     }
-    let actual = sha256_digest(data);
+    let actual = hash.finish_digest();
     if actual == expected {
         Ok(())
     } else {
