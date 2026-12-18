@@ -120,7 +120,11 @@ pub fn write_request(mut w: impl Write, url: &Url, headers: &[(&str, &str)]) -> 
 
 /// Reads one response: status line, headers, then a `chunked`, `Content-Length` or
 /// read-to-EOF body.
-pub fn read_response(r: impl BufRead) -> io::Result<Response> {
+///
+/// A 2xx body longer than `max_body` bytes is an error, raised before the excess is read, so
+/// the server can't make us buffer more than the caller expects. Other statuses only carry
+/// error text or redirect notes, so their bodies are capped at `MAX_HEAD`.
+pub fn read_response(r: impl BufRead, max_body: u64) -> io::Result<Response> {
     let mut head = r.take(MAX_HEAD);
     let status_line = read_line(&mut head)?;
     let mut parts = status_line.splitn(3, ' ');
@@ -154,15 +158,23 @@ pub fn read_response(r: impl BufRead) -> io::Result<Response> {
     if (100..200).contains(&status) || status == 204 || status == 304 {
         return Ok(resp);
     }
+    let max = if (200..300).contains(&status) {
+        max_body
+    } else {
+        MAX_HEAD
+    };
     if let Some(te) = resp.header("Transfer-Encoding") {
         if !te.eq_ignore_ascii_case("chunked") {
             return Err(invalid(format!("unsupported Transfer-Encoding {te:?}")));
         }
-        resp.body = read_chunked(&mut r)?;
+        resp.body = read_chunked(&mut r, max)?;
     } else if let Some(len) = resp.header("Content-Length") {
         let len: u64 = len
             .parse()
             .map_err(|_| invalid(format!("bad Content-Length {len:?}")))?;
+        if len > max {
+            return Err(too_big(max));
+        }
         // Don't preallocate `len`: the server picks it.
         r.take(len).read_to_end(&mut resp.body)?;
         if resp.body.len() as u64 != len {
@@ -172,23 +184,32 @@ pub fn read_response(r: impl BufRead) -> io::Result<Response> {
             ));
         }
     } else {
-        r.read_to_end(&mut resp.body)?;
+        // One byte past the limit tells "exactly max" from "more than max".
+        r.take(max.saturating_add(1)).read_to_end(&mut resp.body)?;
+        if resp.body.len() as u64 > max {
+            return Err(too_big(max));
+        }
     }
     Ok(resp)
+}
+
+fn too_big(max: u64) -> io::Error {
+    invalid(format!("response body larger than {max} bytes"))
 }
 
 /// Sends `GET url` and reads the whole response: plain TCP for `http://`, TLS for
 /// `https://` with the server certificate checked against Mozilla's roots and `url.host`.
 ///
-/// No redirects are followed, so callers see 3xx responses themselves.
-pub fn get(url: &Url, headers: &[(&str, &str)]) -> io::Result<Response> {
+/// No redirects are followed, so callers see 3xx responses themselves. `max_body` bounds a
+/// 2xx body as in [`read_response`].
+pub fn get(url: &Url, headers: &[(&str, &str)], max_body: u64) -> io::Result<Response> {
     static WEB_PKI: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     let tls = WEB_PKI.get_or_init(|| {
         tls_config(RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         })
     });
-    get_with(url, headers, tls)
+    get_with(url, headers, max_body, tls)
 }
 
 /// TLS 1.2/1.3 client settings trusting only `roots`.
@@ -324,11 +345,16 @@ fn race(addrs: Vec<SocketAddr>, delay: Duration, timeout: Duration) -> io::Resul
     Err(last.unwrap_or_else(|| io::Error::other("connect: no attempt finished")))
 }
 
-fn get_with(url: &Url, headers: &[(&str, &str)], tls: &Arc<ClientConfig>) -> io::Result<Response> {
+fn get_with(
+    url: &Url,
+    headers: &[(&str, &str)],
+    max_body: u64,
+    tls: &Arc<ClientConfig>,
+) -> io::Result<Response> {
     let tcp = connect(url)?;
     if !url.https {
         write_request(&tcp, url, headers)?;
-        return read_response(BufReader::new(tcp));
+        return read_response(BufReader::new(tcp), max_body);
     }
     // An IP-literal host is checked against the certificate's IP SANs, a name against DNS SANs.
     let name = ServerName::try_from(url.host.clone())
@@ -337,17 +363,20 @@ fn get_with(url: &Url, headers: &[(&str, &str)], tls: &Arc<ClientConfig>) -> io:
     // The handshake runs on first write; a bad certificate surfaces there as InvalidData.
     let mut stream = StreamOwned::new(conn, tcp);
     write_request(&mut stream, url, headers)?;
-    read_response(BufReader::new(stream))
+    read_response(BufReader::new(stream), max_body)
 }
 
 /// Decodes a `chunked` body: `<hex size>[;ext]\r\n<data>\r\n` ... `0\r\n<trailers>\r\n`.
-fn read_chunked(r: &mut impl BufRead) -> io::Result<Vec<u8>> {
+fn read_chunked(r: &mut impl BufRead, max: u64) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let line = read_line(&mut r.take(MAX_HEAD))?;
         let size = line.split(';').next().unwrap_or("").trim();
         let size = u64::from_str_radix(size, 16)
             .map_err(|_| invalid(format!("bad chunk size {line:?}")))?;
+        if size > max - body.len() as u64 {
+            return Err(too_big(max));
+        }
         if size == 0 {
             // Trailers are ignored; read up to the blank line that ends the message.
             while !read_line(&mut r.take(MAX_HEAD))?.is_empty() {}
@@ -482,7 +511,42 @@ mod tests {
     }
 
     fn read(raw: &str) -> io::Result<Response> {
-        read_response(raw.as_bytes())
+        read_response(raw.as_bytes(), u64::MAX)
+    }
+
+    #[test]
+    fn bounds_bodies_before_buffering_them() {
+        let read = |raw: &str, max| read_response(raw.as_bytes(), max);
+        let too_big = |r: io::Result<Response>| r.unwrap_err().to_string().contains("larger than");
+        // Exactly at the limit is fine, in every framing.
+        let fits = [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+        ];
+        for raw in fits {
+            assert_eq!(read(raw, 5).unwrap().body, b"hello", "{raw:?}");
+            assert!(too_big(read(raw, 4)), "{raw:?}");
+        }
+        // A huge Content-Length fails up front, not after reading (here: hitting EOF).
+        assert!(too_big(read(
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\nx",
+            1 << 20
+        )));
+        // A chunk size near u64::MAX can't overflow the running total.
+        assert!(too_big(read(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nffffffffffffffff\r\n",
+            10
+        )));
+        // Error and redirect bodies are capped at MAX_HEAD whatever the caller allows.
+        let big_302 = format!(
+            "HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\n{}",
+            "a".repeat(MAX_HEAD as usize + 1)
+        );
+        assert!(too_big(read(&big_302, u64::MAX)));
+        // ...and stay readable when they are small, even if a 2xx body may not be.
+        let small_401 = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(read(small_401, 0).unwrap().body, b"{}");
     }
 
     #[test]
@@ -607,7 +671,7 @@ mod tests {
         let server = thread::spawn(move || serve_once(&listener.accept()?.0));
 
         let url = Url::parse(&format!("http://127.0.0.1:{port}/v2/")).unwrap();
-        let resp = get(&url, &[("Accept", "application/json")]).unwrap();
+        let resp = get(&url, &[("Accept", "application/json")], 2).unwrap();
         assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
         let req = server.join().unwrap().unwrap();
         assert!(req.starts_with(&format!("GET /v2/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n")));
@@ -651,7 +715,13 @@ mod tests {
         roots.add(cert).unwrap();
 
         let url = Url::parse(&format!("https://localhost:{port}/v2/")).unwrap();
-        let resp = get_with(&url, &[("Accept", "application/json")], &tls_config(roots)).unwrap();
+        let resp = get_with(
+            &url,
+            &[("Accept", "application/json")],
+            2,
+            &tls_config(roots),
+        )
+        .unwrap();
         assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
         let req = server.join().unwrap().unwrap();
         assert!(req.starts_with(&format!("GET /v2/ HTTP/1.1\r\nHost: localhost:{port}\r\n")));
@@ -662,7 +732,7 @@ mod tests {
         // The real `get` trusts only Mozilla's roots, so a self-signed cert fails.
         let (port, _, server) = tls_server();
         let url = Url::parse(&format!("https://localhost:{port}/")).unwrap();
-        let err = get(&url, &[]).unwrap_err();
+        let err = get(&url, &[], 2).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("UnknownIssuer"), "{err}");
         assert!(server.join().unwrap().is_err(), "server saw no request");
@@ -672,7 +742,7 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let err = get_with(&url, &[], &tls_config(roots)).unwrap_err();
+        let err = get_with(&url, &[], 2, &tls_config(roots)).unwrap_err();
         assert!(err.to_string().contains("not valid for name"), "{err}");
         assert!(server.join().unwrap().is_err());
     }
