@@ -4,7 +4,50 @@
 //! Flow: `GET /v2/<repo>/manifests/<ref>` -> 401 + challenge -> `GET <token_url>` ->
 //! `{"token": ...}` -> retry with `Authorization: Bearer <token>`.
 
-use crate::reference::Reference;
+use crate::json::Value;
+use crate::reference::{Reference, DEFAULT_REGISTRY};
+
+/// The credentials `docker login` saved for `registry` in Docker's `config.json`: the base64
+/// `user:password` from `auths.<registry>.auth`, which is already what follows
+/// `Authorization: Basic `. `None` when the file has no entry for it.
+///
+/// Keys may be URLs (`https://index.docker.io/v1/` is Docker Hub's); like Docker, only their
+/// host part is compared.
+///
+/// shortcut: only inline `auth` entries; logins kept in `credsStore`/`credHelpers` (an OS
+/// keychain) or as an `identitytoken` (OAuth refresh) pull anonymously. Run the helper
+/// binaries if users need those.
+pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<String>, String> {
+    let doc = Value::parse(config)?;
+    let Some(Value::Object(auths)) = doc.get("auths") else {
+        return Ok(None);
+    };
+    for (key, entry) in auths {
+        let host = key
+            .strip_prefix("https://")
+            .or_else(|| key.strip_prefix("http://"))
+            .unwrap_or(key);
+        let host = host.split('/').next().unwrap_or(host);
+        let host = match host {
+            "index.docker.io" | "registry-1.docker.io" => DEFAULT_REGISTRY,
+            h => h,
+        };
+        // A login kept in a credential helper leaves an empty `auth` behind.
+        let auth = entry.get("auth").and_then(Value::as_str).unwrap_or("");
+        if host != registry || auth.is_empty() {
+            continue;
+        }
+        // It goes into a header verbatim, so it must be plain base64.
+        if !auth
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        {
+            return Err(format!("auths.{key}.auth is not base64"));
+        }
+        return Ok(Some(auth.to_string()));
+    }
+    Ok(None)
+}
 
 /// A parsed `Bearer` challenge. Other auth-params (e.g. `scope`, `error`) are ignored: we
 /// always ask for the pull scope of the reference we are fetching.
@@ -184,6 +227,37 @@ mod tests {
             parse(r#"Foo, Bearer realm="https://r/t""#).realm,
             "https://r/t"
         );
+    }
+
+    #[test]
+    fn reads_docker_login_credentials() {
+        let config = r#"{
+            "auths": {
+                "https://index.docker.io/v1/": {"auth": "aHViOnB3"},
+                "ghcr.io": {"auth": "Z2g6cHc="},
+                "localhost:5000": {"auth": "bG9jYWw6cHc="},
+                "quay.io": {"auth": ""}
+            },
+            "credsStore": "desktop"
+        }"#;
+        let auth = |r: &str| docker_config_auth(config, r).unwrap();
+        assert_eq!(auth(DEFAULT_REGISTRY).as_deref(), Some("aHViOnB3"));
+        assert_eq!(auth("ghcr.io").as_deref(), Some("Z2g6cHc="));
+        assert_eq!(auth("localhost:5000").as_deref(), Some("bG9jYWw6cHc="));
+        // Helper-kept login, unknown host, a host that only starts the same.
+        assert_eq!(auth("quay.io"), None);
+        assert_eq!(auth("gcr.io"), None);
+        assert_eq!(auth("localhost"), None);
+        assert_eq!(docker_config_auth("{}", "ghcr.io").unwrap(), None);
+        assert_eq!(
+            docker_config_auth(r#"{"auths": []}"#, "ghcr.io").unwrap(),
+            None
+        );
+
+        // Never put anything but base64 into the header.
+        let bad = r#"{"auths": {"ghcr.io": {"auth": "eDp5\r\nX-Evil: 1"}}}"#;
+        assert!(docker_config_auth(bad, "ghcr.io").is_err());
+        assert!(docker_config_auth("not json", "ghcr.io").is_err());
     }
 
     #[test]

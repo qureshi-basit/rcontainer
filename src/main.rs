@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
+use rcontainer::auth::docker_config_auth;
 use rcontainer::reference::Reference;
 use rcontainer::registry::Registry;
 
@@ -89,11 +90,35 @@ fn pull(image: Reference, dest: &Path) -> std::io::Result<()> {
     let rootfs = dest.join("rootfs");
     std::fs::create_dir_all(&rootfs)?;
     let name = image.to_string();
-    let (config, layers) = Registry::new(image).pull(&rootfs)?;
+    let credentials = saved_login(&image.registry)?;
+    let (config, layers) = Registry::new(image)
+        .with_credentials(credentials)
+        .pull(&rootfs)?;
     // Written last, so its presence marks a complete pull.
     std::fs::write(dest.join("image.json"), config)?;
     println!("pulled {name} ({layers} layers) into {}", rootfs.display());
     Ok(())
+}
+
+/// The `docker login` credentials for `registry` from `$DOCKER_CONFIG/config.json` (default
+/// `~/.docker/config.json`), or `None` when there is no such file or entry.
+fn saved_login(registry: &str) -> std::io::Result<Option<String>> {
+    let dir = match (std::env::var_os("DOCKER_CONFIG"), std::env::var_os("HOME")) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(home)) => Path::new(&home).join(".docker"),
+        (None, None) => return Ok(None),
+    };
+    let path = dir.join("config.json");
+    let config = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        r => r?,
+    };
+    docker_config_auth(&config, registry).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", path.display()),
+        )
+    })
 }
 
 fn check(ret: c_int, what: &str) -> std::io::Result<()> {

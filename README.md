@@ -29,6 +29,12 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   began streaming to disk too). CI runs them too, but no CI
   pass has been seen from here yet.
   `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
+  Private images: if `docker login` saved a password for the registry in
+  `$DOCKER_CONFIG/config.json` (default `~/.docker/config.json`, an `auths.<host>.auth`
+  entry), `pull` sends it to the registry's token endpoint (never over plain HTTP, except to
+  a loopback host). Logins kept in a credential helper (`credsStore`/`credHelpers`) aren't
+  read, and those pulls stay anonymous. Tested against a fake registry only, not a real
+  private repository.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 and SHA-512 blob digests (FIPS 180-4 vectors, and
@@ -36,7 +42,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP (IPv4 and
   `[::1]`) and HTTPS servers, refusing untrusted or misnamed certificates, giving up on a hung name
   lookup, and connecting past a blackholed address without waiting out its timeout), the
-  registry pull flow against a scripted fake registry (token, expired-token refresh, index, redirects, and a
+  registry pull flow against a scripted fake registry (token, logged-in token, expired-token refresh, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`, and a ~300 KB stream of
@@ -51,7 +57,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   alongside `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`; any of
   them failing fails the build.
 
-What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
+What it does **not** do yet: no use of the image config by `run`, no Docker credential
+helpers or registries that only accept HTTP `Basic` auth, no
 cgroups/resource limits, no overlayfs (writes go straight into the rootfs), no
 networking namespace, no `pivot_root` (chroot only, so not a hard security boundary),
 no OCI spec. Linux only.
@@ -87,7 +94,8 @@ image, unpack it, run it isolated with limits and networking.
     separators in repository components, and a 255-byte name limit.
   - `auth` — finds the `Bearer realm=...,service=...` challenge in a registry's
     `WWW-Authenticate` header(s), skipping other schemes such as `Basic`, and builds the
-    anonymous pull-token URL for a `Reference`.
+    pull-token URL for a `Reference`; `docker_config_auth` reads the base64 login that
+    `docker login` saved for a registry in Docker's `config.json`.
   - `layer` — classifies each layer-tarball path as extract, whiteout (`.wh.<name>`) or
     opaque directory (`.wh..wh..opq`), normalised relative to the rootfs, rejecting `..`
     traversal.
@@ -127,8 +135,8 @@ image, unpack it, run it isolated with limits and networking.
     Connects with Happy Eyeballs (RFC 8305): addresses alternate IPv6/IPv4 and a new attempt
     starts every 250 ms until one connects, so a dead IPv6 route doesn't cost 30 s per
     address. It doesn't follow redirects; `registry` does.
-  - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (anonymous
-    Bearer token on a 401, replaced with a fresh one if it expires mid-pull, one retry per
+  - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (Bearer
+    token on a 401, anonymous or logged in with `with_credentials`, replaced with a fresh one if it expires mid-pull, one retry per
     request), picks `linux/<host arch>` from an index and returns the
     config and layer descriptors; `blob_to` streams one into any writer, hashing it on the
     way, and checks its size and digest (`blob` collects it in memory); `pull`
@@ -169,6 +177,7 @@ image, unpack it, run it isolated with limits and networking.
   manifest and `diff_id` digests as well as `sha256:` (unit-tested; no public registry seen
   serving sha512), and applying PAX global (`g`) headers to every later layer entry, and
   pulling from bracketed IPv6 registry hosts (`[::1]:5000/app`, plain HTTP on loopback),
+  and pulling private images with `docker login`'s saved credentials (fake-registry tested),
   done;
   the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass

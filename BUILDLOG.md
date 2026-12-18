@@ -1185,3 +1185,43 @@ struct, and add the brackets in exactly one function whenever it goes back into 
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`).
+
+## 2026-12-18 — M2: pull private images with `docker login` credentials
+
+**What changed**
+- New `auth::docker_config_auth(config_json, registry)`: finds the `auths.<host>.auth` entry
+  that `docker login` writes to Docker's `config.json` and returns it. Keys are compared by
+  host, as Docker does, so `https://index.docker.io/v1/` matches `docker.io`. Empty entries
+  (logins kept in a credential helper) are skipped. A value that isn't plain base64 is an
+  error, because it goes into a header verbatim.
+- `Registry::with_credentials`: `fetch_token` sends `Authorization: Basic <auth>` to the
+  token endpoint. It refuses when the realm is plain `http://` on a non-loopback host, so
+  the password never crosses the network in clear. `send` now takes the `Authorization`
+  value per call (still only sent to the first URL's origin), which also removed the old
+  "clear the stale token before fetching a new one" workaround.
+- `rcontainer pull` reads `$DOCKER_CONFIG/config.json` (default `~/.docker/config.json`). A
+  missing file means an anonymous pull, as before.
+- New tests: config parsing (Docker Hub's URL key, ports, helper-kept logins, a CR/LF
+  injection attempt), and a fake registry whose token server only answers the right `Basic`
+  login, a plain-http realm that must not get the password, and a loopback one that may.
+  fmt, clippy `-D warnings` and 89 unit tests pass. No real private repository was pulled.
+
+**Why this step**
+Closing M2 still waits on a human reading CI (`gh` is denied here). The README's "not yet"
+list named private-registry logins as the biggest gap left in `pull`: any private repository
+on Docker Hub, ghcr.io or GitLab failed with a 401 from the token server. Reusing `docker
+login`'s file means there's no new CLI flag or password prompt to design.
+
+**Gotcha worth sharing**
+The `auth` field in `~/.docker/config.json` is `base64("user:password")`, which is exactly
+what HTTP Basic auth puts after `Basic `. So a client can forward it without a base64
+decoder, but it still has to check the alphabet: a hand-edited value with `\r\n` in it would
+otherwise become a header injection. The other trap is where the password goes. With Bearer
+auth the registry names the token server (`realm=`), so a compromised or misconfigured
+registry can point it at any URL. Docker sends the login to whatever realm it is given, so
+a client should at least refuse when that realm is plain HTTP.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`). Open M2 follow-ups: registries
+that only send a `Basic` challenge (`registry:2` with htpasswd), and Docker credential helpers.
