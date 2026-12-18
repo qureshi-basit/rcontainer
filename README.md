@@ -107,7 +107,9 @@ image, unpack it, run it isolated with limits and networking.
     descriptor's `sha256:` digest. sha512 digests are refused for now.
   - `http` — std-only HTTP/1.1 client: `Url` parsing, `GET` requests (CR/LF in header values
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
-    on the header section. `get` speaks plain `http://` over `TcpStream` and `https://` over
+    on the header section. Bodies are capped too, before they are buffered: a 2xx body by the
+    caller's limit (a blob's descriptor `size`, 4 MiB for manifests and tokens), any other
+    status's body by 64 KiB. `get` speaks plain `http://` over `TcpStream` and `https://` over
     rustls (TLS 1.2/1.3, Mozilla roots via `webpki-roots`, host name checked), with 30 s
     name-resolution (lookup on a helper thread), connect and idle read/write timeouts.
     Connects with Happy Eyeballs (RFC 8305): addresses alternate IPv6/IPv4 and a new attempt
@@ -145,7 +147,8 @@ image, unpack it, run it isolated with limits and networking.
   rootless writes into lower layers' read-only directories, streaming each decompressed
   layer to a staging file instead of memory, and picking the right `arm/v5|v6|v7` image
   for a 32-bit arm host (unit-tested only; no arm hardware here), and finding the Bearer
-  challenge when a registry sends several (`Basic` and `Bearer`) done; the opt-in live Docker Hub
+  challenge when a registry sends several (`Basic` and `Bearer`), and capping every response
+  body before it is buffered (blobs at their descriptor size) done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)

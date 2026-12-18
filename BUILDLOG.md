@@ -955,3 +955,39 @@ can join them and run a single parser.
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2).
+
+## 2026-12-18 — M2: cap response bodies before buffering them
+
+**What changed**
+- `http::read_response` (and so `http::get`) takes a `max_body`. A 2xx body over it is an
+  error raised before the excess is read: a too-big `Content-Length` fails up front, a chunk
+  that would cross the limit fails before it is read, and a read-to-EOF body is read to at
+  most one byte past the limit. Bodies of every other status are capped at 64 KiB.
+- The registry passes the limit through its `Transport`: a blob may not exceed its
+  descriptor's `size`, and manifests, indexes and token responses are capped at 4 MiB.
+  Before, `blob` compared the length only after the whole body was in memory, so a broken or
+  hostile registry (or CDN) could stream until the process ran out of RAM.
+- The test fake registry now encodes each reply as raw HTTP and parses it back with
+  `read_response`, so the registry tests run the real body-limit code. New tests cover each
+  framing at and one byte past the limit, a huge `Content-Length`, a chunk size near
+  `u64::MAX`, oversized and small error bodies, a blob after a redirect, and a 4 MiB + 1
+  manifest. fmt, clippy `-D warnings` and 78 tests pass. The live Docker Hub pulls
+  (`alpine:3.21`, multi-layer `python:3.13-alpine3.21`) pass again without root.
+
+**Why this step**
+M2's exit check (a green CI run on `main`) still can't be read from this session (`gh` is
+denied). Of the open gaps, this one was at a trust boundary: the descriptor size we already
+trusted (it comes from a digest-verified manifest) wasn't used to bound the download it
+describes. Streaming blobs to disk is still the bigger follow-up, and it can keep these limits.
+
+**Gotcha worth sharing**
+Apply the caller's limit only to 2xx bodies. Blob `GET`s usually answer `307` first, and Go's
+`http.Redirect`, which the reference registry uses, writes an HTML body that holds the whole
+signed CDN URL. That body can be hundreds of bytes, while the empty layer many images carry
+is a 32-byte gzip blob. With one limit for every response, the redirect itself would fail
+the pull. Also, check a chunk with `size > max - len`, not `len + size > max`. The chunk size
+comes from the server, and `ffffffffffffffff` makes the addition wrap.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2).

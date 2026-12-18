@@ -17,15 +17,20 @@ use crate::manifest::{self, Descriptor, Manifest};
 use crate::reference::Reference;
 use crate::unpack::unpack;
 
-/// Sends one `GET` with the given headers and returns the whole response.
-pub trait Transport: FnMut(&Url, &[(&str, &str)]) -> io::Result<Response> {}
-impl<F: FnMut(&Url, &[(&str, &str)]) -> io::Result<Response>> Transport for F {}
+/// Sends one `GET` with the given headers and returns the whole response, refusing a 2xx body
+/// longer than the given byte count (see [`http::read_response`]).
+pub trait Transport: FnMut(&Url, &[(&str, &str)], u64) -> io::Result<Response> {}
+impl<F: FnMut(&Url, &[(&str, &str)], u64) -> io::Result<Response>> Transport for F {}
 
 /// The real transport, `http::get`.
-pub type HttpGet = fn(&Url, &[(&str, &str)]) -> io::Result<Response>;
+pub type HttpGet = fn(&Url, &[(&str, &str)], u64) -> io::Result<Response>;
 
 /// Blob `GET`s usually redirect once to a CDN; more than this is a loop.
 const MAX_REDIRECTS: usize = 5;
+
+/// Largest manifest, index or token response we buffer. Real ones are a few KiB; a blob's
+/// limit is instead its descriptor's `size`.
+const MAX_DOCUMENT: u64 = 4 << 20;
 
 /// A pull session for one image reference. Holds the bearer token once it has one.
 pub struct Registry<T> {
@@ -78,10 +83,14 @@ impl<T: Transport> Registry<T> {
         }
     }
 
-    /// Downloads a blob (config or layer) and checks its size and digest.
+    /// Downloads a blob (config or layer) and checks its size and digest. A body longer than
+    /// the descriptor's `size` is refused before it is buffered.
     pub fn blob(&mut self, d: &Descriptor) -> io::Result<Vec<u8>> {
         let path = format!("/v2/{}/blobs/{}", self.reference.repository, d.digest);
-        let body = self.get(&path, "*/*")?.body;
+        let body = self
+            .get(&path, "*/*", d.size)
+            .map_err(|e| io::Error::new(e.kind(), format!("blob {}: {e}", d.digest)))?
+            .body;
         if body.len() as u64 != d.size {
             return Err(invalid(format!(
                 "blob {}: got {} bytes, descriptor says {}",
@@ -145,7 +154,7 @@ impl<T: Transport> Registry<T> {
             "/v2/{}/manifests/{tag_or_digest}",
             self.reference.repository
         );
-        let body = self.get(&path, manifest::ACCEPT)?.body;
+        let body = self.get(&path, manifest::ACCEPT, MAX_DOCUMENT)?.body;
         // Tags can't contain ':', digests always do.
         if tag_or_digest.contains(':') {
             digest::verify(tag_or_digest, &body).map_err(invalid)?;
@@ -160,9 +169,9 @@ impl<T: Transport> Registry<T> {
     /// A 401 while holding a token means it expired (Docker Hub's last 300 s, shorter than a
     /// big pull), so it is replaced. One retry per request: a registry that keeps refusing
     /// fails here instead of looping.
-    fn get(&mut self, path: &str, accept: &str) -> io::Result<Response> {
+    fn get(&mut self, path: &str, accept: &str, max_body: u64) -> io::Result<Response> {
         let url = format!("{}{path}", self.base);
-        let mut resp = self.send(&url, accept)?;
+        let mut resp = self.send(&url, accept, max_body)?;
         if resp.status == 401 {
             // Repeated headers mean the same as one comma-joined list (RFC 7230 §3.2.2), and a
             // registry may send `Basic` and `Bearer` challenges separately.
@@ -179,7 +188,7 @@ impl<T: Transport> Registry<T> {
             // Drop the stale token first: `send` would otherwise attach it to the token request.
             self.token = None;
             self.token = Some(self.fetch_token(&challenge)?);
-            resp = self.send(&url, accept)?;
+            resp = self.send(&url, accept, max_body)?;
         }
         if resp.status != 200 {
             return Err(io::Error::other(format!("GET {url}: HTTP {}", resp.status)));
@@ -189,7 +198,7 @@ impl<T: Transport> Registry<T> {
 
     fn fetch_token(&mut self, challenge: &BearerChallenge) -> io::Result<String> {
         let url = challenge.token_url(&self.reference);
-        let resp = self.send(&url, "application/json")?;
+        let resp = self.send(&url, "application/json", MAX_DOCUMENT)?;
         if resp.status != 200 {
             return Err(io::Error::other(format!(
                 "token {url}: HTTP {}",
@@ -209,7 +218,7 @@ impl<T: Transport> Registry<T> {
 
     /// One request, following redirects. The token is only sent to the API host itself: a
     /// CDN that a blob redirects to must not see it (S3 even rejects the extra header).
-    fn send(&mut self, url: &str, accept: &str) -> io::Result<Response> {
+    fn send(&mut self, url: &str, accept: &str, max_body: u64) -> io::Result<Response> {
         let mut url = Url::parse(url).map_err(invalid)?;
         let origin = (url.https, url.host.clone(), url.port);
         for _ in 0..=MAX_REDIRECTS {
@@ -222,7 +231,7 @@ impl<T: Transport> Registry<T> {
             if let Some(auth) = &auth {
                 headers.push(("Authorization", auth));
             }
-            let resp = (self.transport)(&url, &headers)?;
+            let resp = (self.transport)(&url, &headers, max_body)?;
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }
@@ -350,19 +359,29 @@ mod tests {
     }
 
     /// A registry whose routes answer from `route(url, authorization)`, logging each request.
+    /// Answers go over the wire format and back through `http::read_response`, so body limits
+    /// apply as they would on a socket.
     fn fake(
         reference: &str,
         log: &Log,
         route: impl Fn(&str, Option<&str>) -> io::Result<Response>,
     ) -> Registry<impl Transport> {
         let seen = log.clone();
-        let transport = move |url: &Url, headers: &[(&str, &str)]| {
+        let transport = move |url: &Url, headers: &[(&str, &str)], max_body: u64| {
             let auth = headers
                 .iter()
                 .find(|(n, _)| *n == "Authorization")
                 .map(|(_, v)| v.to_string());
             let url = url_string(url);
-            let r = route(&url, auth.as_deref());
+            let r = route(&url, auth.as_deref()).and_then(|r| {
+                let mut raw = format!("HTTP/1.1 {} X\r\n", r.status);
+                for (name, value) in &r.headers {
+                    raw.push_str(&format!("{name}: {value}\r\n"));
+                }
+                raw.push_str(&format!("Content-Length: {}\r\n\r\n", r.body.len()));
+                let raw = [raw.as_bytes(), &r.body].concat();
+                http::read_response(&raw[..], max_body)
+            });
             seen.borrow_mut().push((url, auth));
             r
         };
@@ -486,15 +505,15 @@ mod tests {
             resp(401, &[("WWW-Authenticate", challenge)], b"")
         });
 
-        assert_eq!(reg.get(path, "*/*").unwrap().body, b"ok");
+        assert_eq!(reg.get(path, "*/*", MAX_DOCUMENT).unwrap().body, b"ok");
         assert_eq!(reg.token.as_deref(), Some("t1"));
 
         *valid.borrow_mut() = None; // t1 expires mid-pull
-        assert_eq!(reg.get(path, "*/*").unwrap().body, b"ok");
+        assert_eq!(reg.get(path, "*/*", MAX_DOCUMENT).unwrap().body, b"ok");
         assert_eq!(reg.token.as_deref(), Some("t2"));
 
         *refuse.borrow_mut() = true;
-        let err = reg.get(path, "*/*").unwrap_err().to_string();
+        let err = reg.get(path, "*/*", MAX_DOCUMENT).unwrap_err().to_string();
         assert!(err.ends_with("HTTP 401"), "{err}");
         assert_eq!(*issued.borrow(), 3, "one fresh token per request, no loop");
 
@@ -646,6 +665,34 @@ mod tests {
     }
 
     #[test]
+    fn refuses_bodies_larger_than_expected() {
+        let desc = Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            digest: digest::sha256_digest(b"layer"),
+            size: 5,
+        };
+        // A blob may not run past its descriptor's size, even after a redirect.
+        let mut reg = fake("localhost:5000/app", &Log::default(), |url, _| {
+            if url.contains("/blobs/") {
+                return resp(307, &[("Location", "/cdn")], b"");
+            }
+            resp(200, &[], b"layer plus a lot more")
+        });
+        let err = reg.blob(&desc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("larger than 5 bytes"), "{err}");
+        assert!(err.to_string().contains(&desc.digest), "{err}");
+
+        // Manifests are capped at MAX_DOCUMENT.
+        let huge = vec![b' '; MAX_DOCUMENT as usize + 1];
+        let mut reg = fake("localhost:5000/app", &Log::default(), |_, _| {
+            resp(200, &[], &huge)
+        });
+        let err = reg.resolve().unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
     fn surfaces_http_errors_and_bad_redirects() {
         let mut reg = fake("localhost:5000/app:1", &Log::default(), |_, _| {
             resp(404, &[], b"")
@@ -704,12 +751,20 @@ mod tests {
             );
             resp(401, &[basic, bearer], b"")
         });
-        assert_eq!(reg.get("/v2/app/tags/list", "*/*").unwrap().body, b"ok");
+        assert_eq!(
+            reg.get("/v2/app/tags/list", "*/*", MAX_DOCUMENT)
+                .unwrap()
+                .body,
+            b"ok"
+        );
 
         let mut reg = fake("registry.example/app", &Log::default(), |_, _| {
             resp(401, &[], b"")
         });
-        let err = reg.get("/v2/", "*/*").unwrap_err().to_string();
+        let err = reg
+            .get("/v2/", "*/*", MAX_DOCUMENT)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("without WWW-Authenticate"), "{err}");
     }
 }
