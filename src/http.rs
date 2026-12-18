@@ -142,10 +142,17 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Writes a `GET` request for `url` with extra `headers` (e.g. `Accept`, `Authorization`).
-pub fn write_request(mut w: impl Write, url: &Url, headers: &[(&str, &str)]) -> io::Result<()> {
+/// Writes a request for `url` with extra `headers` (e.g. `Accept`, `Authorization`): a `GET`,
+/// or a `POST` carrying `body` (the caller names its `Content-Type`).
+pub fn write_request(
+    mut w: impl Write,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> io::Result<()> {
+    let method = if body.is_some() { "POST" } else { "GET" };
     let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rcontainer/{}\r\nConnection: close\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rcontainer/{}\r\nConnection: close\r\n",
         url.target,
         url.host_header(),
         env!("CARGO_PKG_VERSION")
@@ -157,8 +164,12 @@ pub fn write_request(mut w: impl Write, url: &Url, headers: &[(&str, &str)]) -> 
         }
         req.push_str(&format!("{name}: {value}\r\n"));
     }
+    if let Some(body) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     req.push_str("\r\n");
     w.write_all(req.as_bytes())?;
+    w.write_all(body.unwrap_or_default())?;
     w.flush()
 }
 
@@ -276,13 +287,24 @@ pub fn get_to(
     max_body: u64,
     sink: &mut dyn Write,
 ) -> io::Result<Response> {
+    request_to(url, headers, None, max_body, sink)
+}
+
+/// Like [`get_to`], but a `body` makes it a `POST` (see [`write_request`]).
+pub fn request_to(
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_body: u64,
+    sink: &mut dyn Write,
+) -> io::Result<Response> {
     static WEB_PKI: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     let tls = WEB_PKI.get_or_init(|| {
         tls_config(RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         })
     });
-    get_with(url, headers, max_body, tls, sink)
+    request_with(url, headers, body, max_body, tls, sink)
 }
 
 /// TLS 1.2/1.3 client settings trusting only `roots`.
@@ -418,16 +440,17 @@ fn race(addrs: Vec<SocketAddr>, delay: Duration, timeout: Duration) -> io::Resul
     Err(last.unwrap_or_else(|| io::Error::other("connect: no attempt finished")))
 }
 
-fn get_with(
+fn request_with(
     url: &Url,
     headers: &[(&str, &str)],
+    body: Option<&[u8]>,
     max_body: u64,
     tls: &Arc<ClientConfig>,
     sink: &mut dyn Write,
 ) -> io::Result<Response> {
     let tcp = connect(url)?;
     if !url.https {
-        write_request(&tcp, url, headers)?;
+        write_request(&tcp, url, headers, body)?;
         return read_response_to(BufReader::new(tcp), max_body, sink);
     }
     // An IP-literal host is checked against the certificate's IP SANs, a name against DNS SANs.
@@ -436,7 +459,7 @@ fn get_with(
     let conn = ClientConnection::new(Arc::clone(tls), name).map_err(io::Error::other)?;
     // The handshake runs on first write; a bad certificate surfaces there as InvalidData.
     let mut stream = StreamOwned::new(conn, tcp);
-    write_request(&mut stream, url, headers)?;
+    write_request(&mut stream, url, headers, body)?;
     read_response_to(BufReader::new(stream), max_body, sink)
 }
 
@@ -698,13 +721,27 @@ mod tests {
     fn writes_request_and_rejects_header_injection() {
         let url = Url::parse("http://localhost:5000/v2/app/manifests/1.0").unwrap();
         let mut out = Vec::new();
-        write_request(&mut out, &url, &[("Accept", "a/b, c/d")]).unwrap();
+        write_request(&mut out, &url, &[("Accept", "a/b, c/d")], None).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("GET /v2/app/manifests/1.0 HTTP/1.1\r\nHost: localhost:5000\r\n"));
         assert!(out.contains("\r\nConnection: close\r\nAccept: a/b, c/d\r\n\r\n"));
 
+        // A body makes it a POST, sized by Content-Length.
+        let mut out = Vec::new();
+        let form = [("Content-Type", "application/x-www-form-urlencoded")];
+        write_request(&mut out, &url, &form, Some(b"a=1&b=2")).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with("POST /v2/app/manifests/1.0 HTTP/1.1\r\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("urlencoded\r\nContent-Length: 7\r\n\r\na=1&b=2"),
+            "{out}"
+        );
+
         let evil = [("Authorization", "Bearer x\r\nX-Evil: 1")];
-        assert!(write_request(io::sink(), &url, &evil).is_err());
+        assert!(write_request(io::sink(), &url, &evil, None).is_err());
     }
 
     #[test]
@@ -853,9 +890,10 @@ mod tests {
 
         let url = Url::parse(&format!("https://localhost:{port}/v2/")).unwrap();
         let mut body = Vec::new();
-        let resp = get_with(
+        let resp = request_with(
             &url,
             &[("Accept", "application/json")],
+            None,
             2,
             &tls_config(roots),
             &mut body,
@@ -881,7 +919,8 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let err = get_with(&url, &[], 2, &tls_config(roots), &mut io::sink()).unwrap_err();
+        let err =
+            request_with(&url, &[], None, 2, &tls_config(roots), &mut io::sink()).unwrap_err();
         assert!(err.to_string().contains("not valid for name"), "{err}");
         assert!(server.join().unwrap().is_err());
     }
