@@ -1263,3 +1263,41 @@ before assuming it still means what it did.
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`). Open M2 follow-up: Docker
 credential helpers (`credsStore`/`credHelpers`).
+
+## 2026-12-18 — M2: read logins from Docker credential helpers
+
+**What changed**
+- `auth::docker_credential_helper` finds the helper `config.json` names for a registry
+  (`credHelpers.<host>` first, then `credsStore`). Names that could turn
+  `docker-credential-<name>` into a path (`/`, leading `.`, spaces) are refused.
+- `auth::credential_helper_get` runs `docker-credential-<name> get`, writes the server URL to
+  its stdin (`https://index.docker.io/v1/` for Docker Hub, the host otherwise) and turns the
+  `{"Username","Secret"}` reply into base64 `user:secret` with a small std-only RFC 4648
+  encoder. The helpers' "credentials not found" reply means no login; a `<token>` username
+  (an OAuth identity token) pulls anonymously for now.
+- `pull` asks the helper first, then falls back to inline `auths` entries. A helper that isn't
+  installed gets a warning and an anonymous pull, as before; any other helper failure stops
+  the pull.
+- New tests: helper selection and name checks, the RFC 4648 base64 vectors, and fake helper
+  shell scripts in a temp dir (success, not found, identity token, failure, bad JSON, missing
+  binary). fmt, clippy `-D warnings` and 94 unit tests pass. No real helper (`desktop`,
+  `pass`, `secretservice`) was run.
+
+**Why this step**
+M2 still waits on a human seeing CI green on `main`, and the last entry left credential
+helpers as the open `pull` follow-up. Docker Desktop and most Linux desktop setups write
+`"credsStore"` on the first `docker login`, so the inline `auth` support only reached
+people with no helper at all.
+
+**Gotcha worth sharing**
+A credential helper is a plain program you talk to over stdin and stdout, and its "not found"
+answer isn't an exit code or a JSON field. Each helper prints the same sentence,
+`credentials not found in native keychain`, and exits 1. Telling "no login saved" apart from
+"keychain locked" means matching that string. Also, Docker Hub's login is stored under
+`https://index.docker.io/v1/`, not `docker.io`, so asking for the host you pull from finds
+nothing.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`). Smaller M2 leftover:
+exchanging `identitytoken`s for registry tokens.

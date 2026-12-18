@@ -14,27 +14,20 @@ use crate::reference::{Reference, DEFAULT_REGISTRY};
 /// Keys may be URLs (`https://index.docker.io/v1/` is Docker Hub's); like Docker, only their
 /// host part is compared.
 ///
-/// shortcut: only inline `auth` entries; logins kept in `credsStore`/`credHelpers` (an OS
-/// keychain) or as an `identitytoken` (OAuth refresh) pull anonymously. Run the helper
-/// binaries if users need those.
+/// Logins kept in a credential helper are read by [`docker_credential_helper`] and
+/// [`credential_helper_get`]; this only reads inline entries.
+///
+/// shortcut: an `identitytoken` (OAuth refresh) entry pulls anonymously. Exchange it at the
+/// token endpoint if users need those.
 pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<String>, String> {
     let doc = Value::parse(config)?;
     let Some(Value::Object(auths)) = doc.get("auths") else {
         return Ok(None);
     };
     for (key, entry) in auths {
-        let host = key
-            .strip_prefix("https://")
-            .or_else(|| key.strip_prefix("http://"))
-            .unwrap_or(key);
-        let host = host.split('/').next().unwrap_or(host);
-        let host = match host {
-            "index.docker.io" | "registry-1.docker.io" => DEFAULT_REGISTRY,
-            h => h,
-        };
         // A login kept in a credential helper leaves an empty `auth` behind.
         let auth = entry.get("auth").and_then(Value::as_str).unwrap_or("");
-        if host != registry || auth.is_empty() {
+        if config_host(key) != registry || auth.is_empty() {
             continue;
         }
         // It goes into a header verbatim, so it must be plain base64.
@@ -47,6 +40,137 @@ pub fn docker_config_auth(config: &str, registry: &str) -> Result<Option<String>
         return Ok(Some(auth.to_string()));
     }
     Ok(None)
+}
+
+/// The registry host a `config.json` key names. Keys may be URLs
+/// (`https://index.docker.io/v1/` is Docker Hub's); like Docker, only the host is compared.
+fn config_host(key: &str) -> &str {
+    let host = key
+        .strip_prefix("https://")
+        .or_else(|| key.strip_prefix("http://"))
+        .unwrap_or(key);
+    match host.split('/').next().unwrap_or(host) {
+        "index.docker.io" | "registry-1.docker.io" => DEFAULT_REGISTRY,
+        h => h,
+    }
+}
+
+/// The credential helper Docker's `config.json` keeps `registry`'s login in: its
+/// `credHelpers` entry, else the `credsStore` default. The program to run is
+/// `docker-credential-<name>`; names that could make that a path are refused.
+pub fn docker_credential_helper(config: &str, registry: &str) -> Result<Option<String>, String> {
+    let doc = Value::parse(config)?;
+    let per_host = match doc.get("credHelpers") {
+        Some(Value::Object(helpers)) => helpers
+            .iter()
+            .find(|(key, _)| config_host(key) == registry)
+            .map(|(_, name)| name),
+        _ => None,
+    };
+    let Some(name) = per_host.or(doc.get("credsStore")).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || name.starts_with('.')
+    {
+        return Err(format!(
+            "credential helper name {name:?} is not a plain name"
+        ));
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// What to ask a credential helper for: Docker stores Docker Hub's login under its v1 index
+/// URL and every other registry's under its host.
+pub fn helper_server_url(registry: &str) -> &str {
+    if registry == DEFAULT_REGISTRY {
+        "https://index.docker.io/v1/"
+    } else {
+        registry
+    }
+}
+
+/// Runs `<program> get` with `server_url` on stdin (the docker-credential-helpers protocol)
+/// and returns the login as base64 `user:secret`, ready for `Authorization: Basic `.
+/// `Ok(None)` when the helper has no login for it. A missing program is an
+/// `io::ErrorKind::NotFound` error, so callers can fall back to pulling anonymously.
+pub fn credential_helper_get(
+    program: &std::ffi::OsStr,
+    server_url: &str,
+) -> std::io::Result<Option<String>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .arg("get")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(server_url.as_bytes());
+    let out = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let name = program.to_string_lossy();
+    if !out.status.success() {
+        // The helpers' shared "not found" message (credentials.ErrCredentialsNotFound).
+        if stdout.contains("credentials not found") {
+            return Ok(None);
+        }
+        return Err(std::io::Error::other(format!(
+            "{name} get failed ({}): {}",
+            out.status,
+            stdout.trim()
+        )));
+    }
+    written?;
+    helper_output_auth(&stdout).map_err(|e| std::io::Error::other(format!("{name} get: {e}")))
+}
+
+/// Turns a helper's `{"Username": ..., "Secret": ...}` reply into base64 `user:secret`.
+///
+/// shortcut: a `<token>` username means `Secret` is an OAuth identity token, which needs a
+/// token-endpoint exchange we don't do yet; those pull anonymously.
+fn helper_output_auth(output: &str) -> Result<Option<String>, String> {
+    let doc = Value::parse(output.trim())?;
+    let field = |k| {
+        doc.get(k)
+            .and_then(Value::as_str)
+            .ok_or(format!("no {k} string in the reply"))
+    };
+    let (user, secret) = (field("Username")?, field("Secret")?);
+    if user == "<token>" || secret.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(base64(format!("{user}:{secret}").as_bytes())))
+}
+
+/// Standard, padded base64 (RFC 4648 §4).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
 }
 
 /// A parsed `Bearer` challenge. Other auth-params (e.g. `scope`, `error`) are ignored: we
@@ -289,6 +413,97 @@ mod tests {
         let bad = r#"{"auths": {"ghcr.io": {"auth": "eDp5\r\nX-Evil: 1"}}}"#;
         assert!(docker_config_auth(bad, "ghcr.io").is_err());
         assert!(docker_config_auth("not json", "ghcr.io").is_err());
+    }
+
+    #[test]
+    fn picks_the_credential_helper() {
+        let config = r#"{
+            "credsStore": "desktop",
+            "credHelpers": {"gcr.io": "gcloud", "https://index.docker.io/v1/": "pass"}
+        }"#;
+        let helper = |r: &str| docker_credential_helper(config, r).unwrap();
+        assert_eq!(helper("gcr.io").as_deref(), Some("gcloud"));
+        assert_eq!(helper(DEFAULT_REGISTRY).as_deref(), Some("pass"));
+        assert_eq!(helper("ghcr.io").as_deref(), Some("desktop"));
+        let none = |c: &str| docker_credential_helper(c, "ghcr.io").unwrap();
+        assert_eq!(none(r#"{"auths": {}}"#), None);
+        assert_eq!(none(r#"{"credsStore": ""}"#), None);
+        // Only a name: `docker-credential-<name>` must not become a path.
+        for bad in ["../../bin/sh", "a/b", ".hidden", "x y"] {
+            let config = format!(r#"{{"credsStore": "{bad}"}}"#);
+            assert!(
+                docker_credential_helper(&config, "ghcr.io").is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            helper_server_url(DEFAULT_REGISTRY),
+            "https://index.docker.io/v1/"
+        );
+        assert_eq!(helper_server_url("localhost:5000"), "localhost:5000");
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        let vectors = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ];
+        for (plain, encoded) in vectors {
+            assert_eq!(base64(plain.as_bytes()), encoded);
+        }
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn runs_a_credential_helper() {
+        use crate::unpack::tests::TempDir;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("cred-helper");
+        // A fake helper: echoes the server URL it was asked for back as the username.
+        let script = |name: &str, body: &str| {
+            let path = tmp.0.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let ok = script(
+            "ok",
+            r#"[ "$1" = get ] || exit 3
+read url; printf '{"ServerURL":"%s","Username":"%s","Secret":"pw"}' "$url" "$url""#,
+        );
+        let got = credential_helper_get(ok.as_os_str(), "ghcr.io").unwrap();
+        assert_eq!(got, Some(base64(b"ghcr.io:pw")));
+
+        let missing = script(
+            "missing",
+            "echo 'credentials not found in native keychain'; exit 1",
+        );
+        assert_eq!(
+            credential_helper_get(missing.as_os_str(), "x").unwrap(),
+            None
+        );
+        let token = script(
+            "token",
+            r#"echo '{"ServerURL":"x","Username":"<token>","Secret":"refresh"}'"#,
+        );
+        assert_eq!(credential_helper_get(token.as_os_str(), "x").unwrap(), None);
+
+        let broken = script("broken", "echo 'keychain locked'; exit 1");
+        let err = credential_helper_get(broken.as_os_str(), "x").unwrap_err();
+        assert!(err.to_string().contains("keychain locked"), "{err}");
+        let garbage = script("garbage", "echo nope");
+        assert!(credential_helper_get(garbage.as_os_str(), "x").is_err());
+
+        let absent = tmp.0.join("docker-credential-absent");
+        let err = credential_helper_get(absent.as_os_str(), "x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
