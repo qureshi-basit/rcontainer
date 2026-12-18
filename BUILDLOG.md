@@ -406,3 +406,39 @@ A live registry pull, same as before.
 Run `rcontainer pull alpine:3.21` on a machine with network access to confirm the live
 path, and close M2 if it works. M5 can then turn `image.json`'s `Cmd`/`Env`/`WorkingDir`
 into `run` defaults.
+
+## 2026-12-18 — M2: restore file and directory mtimes when unpacking layers
+
+**What changed**
+- `unpack` reads the tar header's `mtime` field (and a PAX `mtime` record, which overrides
+  it) and sets it on every regular file it writes, with std's `File::set_modified`.
+- Directory mtimes are set at the end of the layer, together with directory modes, so
+  writing a directory's children afterwards doesn't overwrite them. The time goes on before
+  the mode, so a `0o000` directory can still be opened to set it.
+- Values `SystemTime` can't represent (huge GNU base-256 numbers) are rejected rather than
+  panicking. A pre-1970 PAX time falls back to the header field. Symlink mtimes are not set:
+  std has no `lutimes`, and it isn't worth a syscall yet.
+- 1 new test (61 in total): a read-only directory, a file written inside it afterwards, and
+  a PAX `mtime=3000.5` overriding the header all come out with the expected times and mode.
+
+**Why this step**
+The live-registry check from the last entry couldn't run here (the sandbox wouldn't run the
+binary), so I took the next unpacker gap instead. Without it, every file in a pulled rootfs
+was stamped with the time of the pull, which makes it differ from what `docker pull`
+produces.
+
+**Gotcha worth sharing**
+Timestamps feel cosmetic until Python sees them. A timestamp-based `.pyc` stores its source
+file's mtime and size, and the import system compares them with `stat()` on every import.
+Unpack an image without restoring mtimes and every shipped `.pyc` looks stale, so Python
+recompiles each module on every start. On a read-only rootfs it can't even save the result,
+and the only symptom is a slower start. The second trap is ordering: creating a file inside
+a directory changes the directory's mtime, so directory times have to be set after
+everything inside them is written, not when the directory entry shows up in the tar.
+
+**Not tested**
+A live registry pull, same as before.
+
+**Next step**
+Run `rcontainer pull alpine:3.21` against a live registry (somewhere the binary is allowed
+to reach the network) and close M2 if it works.
