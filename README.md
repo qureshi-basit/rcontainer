@@ -19,7 +19,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   checks the result against the config's `rootfs.diff_ids` and unpacks it (whiteouts
   applied) into `<dir>/rootfs`, then saves the config as `<dir>/image.json`. `<dir>` must
   be missing or empty. Loopback registries (e.g. a local
-  `registry:2` at `localhost:5000/...`) are reached over plain HTTP, all others over HTTPS
+  `registry:2` at `localhost:5000/...`, `127.0.0.1:5000/...` or `[::1]:5000/...`) are
+  reached over plain HTTP, all others over HTTPS
   (rustls, certificates checked against Mozilla's roots). The flow is tested against a
   scripted fake registry and TLS against a loopback rustls server. An opt-in end-to-end
   test (`cargo test --test live_registry -- --ignored`) pulls `alpine:3.21` and the
@@ -32,8 +33,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 and SHA-512 blob digests (FIPS 180-4 vectors, and
   `sha256sum` for SHA-256),
-  HTTP/1.1 request/response handling (including `GET`s against loopback HTTP and HTTPS
-  servers, refusing untrusted or misnamed certificates, giving up on a hung name
+  HTTP/1.1 request/response handling (including `GET`s against loopback HTTP (IPv4 and
+  `[::1]`) and HTTPS servers, refusing untrusted or misnamed certificates, giving up on a hung name
   lookup, and connecting past a blackholed address without waiting out its timeout), the
   registry pull flow against a scripted fake registry (token, expired-token refresh, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
@@ -81,7 +82,8 @@ image, unpack it, run it isolated with limits and networking.
 - `src/lib.rs` — pure, root-free logic, unit-tested on its own:
   - `reference` — parses Docker-style image references (`alpine` ->
     `docker.io/library/alpine:latest`; `localhost:5000/app@sha256:...`), checking names
-    against the distribution grammar: `host[:port]` registries, `.`/`_`/`__`/dash-run
+    against the distribution grammar: `host[:port]` registries (bracketed IPv6 hosts like
+    `[::1]:5000` too), `.`/`_`/`__`/dash-run
     separators in repository components, and a 255-byte name limit.
   - `auth` — finds the `Bearer realm=...,service=...` challenge in a registry's
     `WWW-Authenticate` header(s), skipping other schemes such as `Basic`, and builds the
@@ -112,7 +114,8 @@ image, unpack it, run it isolated with limits and networking.
     registers. `Digest::for_digest` picks the one a `sha256:`/`sha512:` digest names and is an
     `io::Write`, so a blob can be hashed as it streams; `verify(digest, bytes)` checks a
     downloaded blob against its descriptor's digest.
-  - `http` — std-only HTTP/1.1 client: `Url` parsing, `GET` requests (CR/LF in header values
+  - `http` — std-only HTTP/1.1 client: `Url` parsing (bracketed IPv6 hosts included), `GET`
+    requests (CR/LF in header values
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
     on the header section. Bodies are capped too, before they are buffered: a 2xx body by the
     caller's limit (a blob's descriptor `size`, 4 MiB for manifests and tokens), any other
@@ -164,7 +167,9 @@ image, unpack it, run it isolated with limits and networking.
   decoding gzip from any `io::Read` instead of an in-memory slice, and streaming each
   compressed layer blob to a staging file instead of memory, and verifying `sha512:` blob,
   manifest and `diff_id` digests as well as `sha256:` (unit-tested; no public registry seen
-  serving sha512), and applying PAX global (`g`) headers to every later layer entry, done;
+  serving sha512), and applying PAX global (`g`) headers to every later layer entry, and
+  pulling from bracketed IPv6 registry hosts (`[::1]:5000/app`, plain HTTP on loopback),
+  done;
   the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
