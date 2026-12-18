@@ -36,7 +36,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   anything is written), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
   layer tarballs into a temp directory (including file, directory and symlink mtimes, and
-  owners: our own ids applied with setuid kept, others' ids skipped without root). They do not
+  owners: our own ids applied with setuid kept, others' ids skipped without root, and `user.*`
+  xattrs, including binary values, with root-only ones skipped without root). They do not
   need root, network access or namespaces, and run in CI on every push.
 
 What it does **not** do yet: no use of the image config by `run`, no private-registry logins, no
@@ -82,7 +83,9 @@ image, unpack it, run it isolated with limits and networking.
     via `utimensat(AT_SYMLINK_NOFOLLOW)`). Owners (header or PAX `uid`/`gid`) are restored
     with std's `fchown`/`lchown` before the mode is set, so setuid bits survive. Without root
     the kernel refuses other users' ids, and entries stay owned by the user unpacking them, as
-    with `tar`. Not yet: xattrs, device nodes.
+    with `tar`. Xattrs (PAX `SCHILY.xattr.*`, e.g. `security.capability`) are set with
+    `lsetxattr` after the chown, which would clear file capabilities; ones the kernel refuses
+    without root, or the filesystem doesn't support, are skipped. Not yet: device nodes.
   - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
     concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
     `unpack`. Buffers the whole layer in memory for now.
@@ -109,7 +112,7 @@ image, unpack it, run it isolated with limits and networking.
 - One crate family, for TLS only: `rustls` (aws-lc-rs provider) and `webpki-roots`;
   `rcgen` is a dev-dependency that mints throwaway test certificates. Everything else is
   std, and the few syscalls are declared in small `extern "C"` blocks (`main.rs`, and
-  `utimensat` in `unpack`) against the libc std already links.
+  `utimensat` and `lsetxattr` in `unpack`) against the libc std already links.
 
 ## Milestones
 
@@ -119,8 +122,8 @@ image, unpack it, run it isolated with limits and networking.
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
-  `diff_id` checks, restoring file/dir/symlink mtimes and owners, and a DNS-lookup timeout
-  done; an
+  `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, and a DNS-lookup
+  timeout done; an
   opt-in live Docker Hub
   pull test is wired into CI, and M2 closes once it passes there)
 - M3 — cgroups v2 limits (memory, cpu, pids)

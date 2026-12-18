@@ -26,8 +26,11 @@ const MAX_META: u64 = 1 << 20;
 /// File, directory and symlink mtimes are restored (from the header or a PAX `mtime` record),
 /// and so are owners (header or PAX `uid`/`gid`) where the kernel allows it: as root every
 /// entry gets its uid and gid, without root entries stay owned by the user unpacking them.
-/// Xattrs are not restored, and device nodes and FIFOs are skipped: both need root. An entry that would be written through a symlink is rejected rather than
-/// resolved, so a hostile layer can't plant `x -> /` and then write `x/etc/...`.
+/// Xattrs (PAX `SCHILY.xattr.<name>`) are restored the same way: those the kernel refuses us
+/// (`security.*` and `trusted.*` without root) or the filesystem doesn't support are skipped.
+/// Device nodes and FIFOs are skipped: they need root. An entry that would be written through
+/// a symlink is rejected rather than resolved, so a hostile layer can't plant `x -> /` and
+/// then write `x/etc/...`.
 pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
     let mut pending = Pending::default();
     // Paths (and their ancestors) this layer created. Whiteouts and opaque markers only hide
@@ -78,6 +81,7 @@ pub fn unpack(mut layer: impl Read, rootfs: &Path) -> io::Result<()> {
                             gid: id(pending.gid.unwrap_or(header.gid))?,
                             size,
                             link: &link,
+                            xattrs: &pending.xattrs,
                         };
                         let consumed = extract(&mut layer, rootfs, &rel, item, &mut dirs)?;
                         written.extend(rel.ancestors().map(Path::to_path_buf));
@@ -157,6 +161,8 @@ struct Pending {
     mtime: Option<u64>,
     uid: Option<u64>,
     gid: Option<u64>,
+    /// Extended attributes as (name, raw value), in archive order.
+    xattrs: Vec<(String, Vec<u8>)>,
 }
 
 impl Pending {
@@ -182,6 +188,13 @@ impl Pending {
                 // "<secs>[.<frac>]": the fraction is dropped, and a pre-1970 (negative) time
                 // falls back to the header's field.
                 b"mtime" => self.mtime = value()?.split('.').next().and_then(|s| s.parse().ok()),
+                // Go's archive/tar (and so Docker) and GNU tar write xattrs this way. The value
+                // is raw bytes: `security.capability` is a binary struct, not text.
+                key if key.starts_with(b"SCHILY.xattr.") => {
+                    let name = std::str::from_utf8(&key[13..]).map_err(|_| bad())?;
+                    self.xattrs
+                        .push((name.to_owned(), record[eq + 1..].to_vec()));
+                }
                 _ => {}
             }
             data = &data[len..];
@@ -199,6 +212,7 @@ struct Item<'a> {
     gid: u32,
     size: u64,
     link: &'a str,
+    xattrs: &'a [(String, Vec<u8>)],
 }
 
 /// Creates one entry at `rootfs/rel`, replacing whatever a lower layer left there (but
@@ -243,12 +257,15 @@ fn extract(
             }
             // Before the deferred chmod: chown clears setuid/setgid bits.
             owned(lchown(&dest, Some(item.uid), Some(item.gid)))?;
+            // Before the chmod too: a 0o555 dir would refuse us `user.*` xattrs.
+            set_xattrs(&dest, item.xattrs)?;
             dirs.push((dest, item.mode, item.mtime));
             Ok(0)
         }
         b'2' => {
             symlink(item.link, &dest)?;
             owned(lchown(&dest, Some(item.uid), Some(item.gid)))?;
+            set_xattrs(&dest, item.xattrs)?;
             set_symlink_mtime(&dest, item.mtime)?;
             Ok(0)
         }
@@ -265,6 +282,8 @@ fn extract(
             }
             // Before chmod: chown clears setuid/setgid bits.
             owned(fchown(&file, Some(item.uid), Some(item.gid)))?;
+            // After chown, which also clears `security.capability`.
+            set_xattrs(&dest, item.xattrs)?;
             file.set_permissions(fs::Permissions::from_mode(item.mode))?;
             file.set_modified(item.mtime)?;
             Ok(item.size)
@@ -316,6 +335,56 @@ fn set_symlink_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
     let ret = unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) };
     if ret != 0 {
         return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Sets each extended attribute on `path` itself (not a symlink's target). One the kernel
+/// won't let us set (EPERM: `security.*`/`trusted.*` without the capability, `user.*` on a
+/// symlink) or the filesystem doesn't support (EOPNOTSUPP) is skipped, like a chown we may not
+/// make. Any other error, such as a malformed `security.capability` value, is returned.
+fn set_xattrs(path: &Path, xattrs: &[(String, Vec<u8>)]) -> io::Result<()> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn lsetxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *const c_void,
+            size: usize,
+            flags: c_int,
+        ) -> c_int;
+    }
+    const EPERM: i32 = 1;
+    const EOPNOTSUPP: i32 = 95;
+
+    if xattrs.is_empty() {
+        return Ok(());
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid("NUL in path"))?;
+    for (name, value) in xattrs {
+        let c_name = CString::new(name.as_str()).map_err(|_| invalid("NUL in xattr name"))?;
+        // SAFETY: both strings are NUL-terminated and `value` is valid for `value.len()` bytes;
+        // all three outlive the call, which only reads them.
+        let ret = unsafe {
+            lsetxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        if ret != 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(EPERM | EOPNOTSUPP)) {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("set xattr {name} on {}: {err}", path.display()),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -769,6 +838,110 @@ pub(crate) mod tests {
             .file("big", "x\n")
             .bytes();
         assert!(unpack(too_big.as_slice(), root).is_err());
+    }
+
+    /// PAX records `"<len> <key>=<value>\n"`, where `<len>` counts the record's own digits.
+    fn pax(records: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (key, value) in records {
+            let body = key.len() + value.len() + 3; // ' ', '=' and '\n'
+            let mut len = body + 1;
+            while len != body + len.to_string().len() {
+                len = body + len.to_string().len();
+            }
+            out.extend_from_slice(format!("{len} {key}=").as_bytes());
+            out.extend_from_slice(value);
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// The value of xattr `name` on `path` itself, or None if it isn't set (or unsupported).
+    fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        use std::ffi::{c_char, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn lgetxattr(
+                path: *const c_char,
+                name: *const c_char,
+                value: *mut c_void,
+                size: usize,
+            ) -> isize;
+        }
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = CString::new(name).unwrap();
+        let mut buf = vec![0u8; 256];
+        // SAFETY: NUL-terminated strings and a buffer valid for `buf.len()` bytes, all live.
+        let n = unsafe { lgetxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), 256) };
+        buf.truncate(usize::try_from(n).ok()?);
+        Some(buf)
+    }
+
+    #[test]
+    fn restores_xattrs_it_is_allowed_to() {
+        let tmp = TempDir::new("xattr");
+        let root = &tmp.0;
+        // Not every filesystem takes `user.*` xattrs (tmpfs only since Linux 6.6).
+        let probe = root.join("probe");
+        fs::write(&probe, "").unwrap();
+        set_xattrs(&probe, &[("user.probe".into(), b"1".to_vec())]).unwrap();
+        let supported = xattr(&probe, "user.probe").is_some();
+
+        let binary: &[u8] = b"a=b\n\0\xff"; // '=', newline, NUL and non-UTF-8 survive
+        let layer = Tar::default()
+            .entry("pax", b'x', &pax(&[("SCHILY.xattr.user.dir", b"d")]), "", 0)
+            .entry("ro/", b'5', b"", "", 0o555) // xattrs go on before the chmod
+            .entry(
+                "pax",
+                b'x',
+                &pax(&[
+                    ("SCHILY.xattr.user.mime", binary),
+                    ("SCHILY.xattr.trusted.rcontainer", b"t"), // root only
+                ]),
+                "",
+                0,
+            )
+            .entry("ro/file", b'0', b"x", "", 0o444)
+            // `user.*` on a symlink: refused by the kernel, skipped.
+            .entry("pax", b'x', &pax(&[("SCHILY.xattr.user.l", b"l")]), "", 0)
+            .entry("ro/link", b'2', b"", "file", 0o777)
+            .file("ro/plain", "no xattrs\n") // pending xattrs don't leak to the next entry
+            .bytes();
+        unpack(layer.as_slice(), root).unwrap();
+
+        if supported {
+            assert_eq!(xattr(&root.join("ro"), "user.dir").unwrap(), b"d");
+            assert_eq!(xattr(&root.join("ro/file"), "user.mime").unwrap(), binary);
+            assert_eq!(xattr(&root.join("ro/plain"), "user.mime"), None);
+            let root_user = fs::metadata(root).unwrap().uid() == 0;
+            assert_eq!(
+                xattr(&root.join("ro/file"), "trusted.rcontainer").is_some(),
+                root_user
+            );
+        } else {
+            eprintln!(
+                "skipping xattr checks: {} has no user xattrs",
+                root.display()
+            );
+        }
+        assert_eq!(xattr(&root.join("ro/link"), "user.l"), None);
+        assert_eq!(read(root.join("ro/file")), "x");
+        fs::set_permissions(root.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(pax(&[("k", b"v")]), b"6 k=v\n");
+        // A 10-byte record would say "10", making it 11 bytes long.
+        assert_eq!(pax(&[("k", &[b'v'; 5])]), b"11 k=vvvvv\n");
+        let bad_name = Tar::default()
+            .entry(
+                "pax",
+                b'x',
+                &pax(&[("SCHILY.xattr.user.a\0b", b"v")]),
+                "",
+                0,
+            )
+            .file("f", "x\n")
+            .bytes();
+        assert!(unpack(bad_name.as_slice(), root).is_err());
     }
 
     #[test]
