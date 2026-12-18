@@ -6,3 +6,11 @@ license = "MIT OR Apache-2.0"
 description = "A small Docker-style container runtime for Linux"
 
 [dependencies]
+# TLS for https:// registries (see BUILDLOG 2026-12-18): rustls with its default aws-lc-rs
+# provider, Mozilla's root store compiled in so we don't depend on the host's CA bundle layout.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+# Test-only: mints a throwaway certificate per TLS test, so no private key is committed.
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs"] }

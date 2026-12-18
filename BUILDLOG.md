@@ -328,3 +328,47 @@ pull only reaches loopback registries until TLS exists.
 **Next step**
 A TLS transport for `https://` registries (Docker Hub, ghcr.io), the last M2 gap; after
 that, save the image config so `run` can default to its `Cmd`/`Env`.
+
+## 2026-12-18 — M2: HTTPS for registries (rustls)
+
+**What changed**
+- `http::get` now speaks `https://` over a rustls stream: TLS 1.2/1.3, server certificates
+  checked against Mozilla's root store (`webpki-roots`, compiled in) and against the host
+  name (an IP-literal host is matched against IP SANs, not DNS SANs). The message layer
+  is unchanged; it already ran over any `Read`/`Write`.
+- Connections now have a 30 s connect timeout per resolved address and 30 s idle read/write
+  timeouts, so a blackholed registry errors out instead of hanging `pull` forever.
+- First dependencies: `rustls` (aws-lc-rs provider, `tls12` + `std`), `webpki-roots`, and
+  `rcgen` as a dev-dependency. Writing TLS 1.3 plus X.509 path validation by hand would be
+  a large, security-critical project of its own; everything else in M2 stays std-only.
+- 2 new tests (58 in total): a `GET` to a loopback rustls server whose fresh self-signed
+  `localhost` cert is trusted, and two refusals: the same kind of cert under the real
+  Mozilla roots (`UnknownIssuer`), and a trusted `localhost` cert reached as `127.0.0.1`.
+  `rcgen` mints the certificate per run, so no private key is checked in.
+
+**Why this step**
+Every registry except a local `registry:2` is HTTPS-only, so this was the gap between
+`pull` working in tests and pulling `alpine` from Docker Hub. It was the last missing
+transport piece of M2.
+
+**Gotcha worth sharing**
+I started on rustls's `ring` provider for the lighter build, and `clippy -D warnings`
+failed immediately: as of rustls 0.23.48, `rustls::crypto::ring::default_provider()` is
+`#[deprecated]` with the note "no support for post-quantum algorithms". The aws-lc-rs
+provider offers the hybrid X25519MLKEM768 key exchange first by default; ring has no
+ML-KEM. So the "lightweight" choice is now also the one without a post-quantum key
+exchange. I switched to aws-lc-rs and named the provider explicitly
+(`builder_with_provider`) instead of using `ClientConfig::builder()`. That builder panics
+at runtime when it can't pick exactly one provider, which can happen once a second
+provider feature gets enabled somewhere in the dependency graph.
+
+**Not tested**
+A live pull. `rcontainer pull alpine:3.21` from this build sandbox hung until the outer
+150 s timeout, with no error. I couldn't check whether outbound connections are blocked
+here (several Docker Hub addresses at 30 s each would fit), so a live Docker Hub pull is
+still unverified.
+
+**Next step**
+Run `rcontainer pull alpine:3.21` on a machine with network access to confirm the live
+path, then save the image config (`Cmd`, `Env`, `WorkingDir`) next to the rootfs so `run`
+can default to it.
