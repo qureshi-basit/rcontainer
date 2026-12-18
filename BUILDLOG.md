@@ -1086,3 +1086,33 @@ whose hash already matched.
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`).
+
+## 2026-12-18 — M2: verify sha512 digests too
+
+**What changed**
+- `src/digest.rs`: a std-only streaming SHA-512 (`Sha512`) beside `Sha256`, checked against
+  the FIPS 180-4 vectors (empty, `abc`, the 112-byte two-block message, one million `a`s) and
+  against itself for every split point of a 256-byte input.
+- New `Digest` enum: `Digest::for_digest("sha512:...")` validates the digest and returns a
+  hasher for the algorithm it names. `verify`/`verify_hash` use it, so `sha512:` digests are
+  checked instead of refused.
+- `registry`'s streaming `Hashing` writer now takes the expected digest and hashes with its
+  algorithm, so blobs, digest-pinned manifests and `diff_id`s can all be `sha512:`. A
+  fake-registry test pulls a sha512-addressed blob and rejects a tampered one.
+
+**Why this step**
+Closing M2 waits on a human reading CI, which this run can't do. The OCI image spec registers
+two digest algorithms, `sha256` and `sha512`, and the reference parser already accepted both.
+So an image someone pushed with sha512 parsed fine and then failed at verification with "only
+sha256 is supported". That was the last place `pull` refused something the spec allows.
+
+**Gotcha worth sharing**
+SHA-512 is SHA-256 with 64-bit words, but the length field is not just "twice as wide" in
+the obvious place. The padding target moves from byte 56 of a 64-byte block to byte 112 of a
+128-byte block, and the length is 128 bits, not 64. The test that catches a mistake here is
+the 112-byte FIPS message. Its padding can't fit in the first block, so a wrong cutoff fails
+only that vector while `abc` and the empty string still pass.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`).

@@ -30,7 +30,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
-  whiteout/path classification, SHA-256 blob digests (FIPS 180-4 vectors and `sha256sum`),
+  whiteout/path classification, SHA-256 and SHA-512 blob digests (FIPS 180-4 vectors, and
+  `sha256sum` for SHA-256),
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP and HTTPS
   servers, refusing untrusted or misnamed certificates, giving up on a hung name
   lookup, and connecting past a blackholed address without waiting out its timeout), the
@@ -106,9 +107,10 @@ image, unpack it, run it isolated with limits and networking.
     concatenated members) into any `io::Write`, keeping only DEFLATE's 32 KiB window of
     output in memory, and checks CRC-32 and length. The compressed input is any `io::Read`,
     read through an 8 KiB buffer, so neither side has to fit in memory.
-  - `digest` — std-only SHA-256 (`Sha256` is an `io::Write`, so a blob can be hashed as it
-    streams) and `verify(digest, bytes)`, which checks a downloaded blob against its
-    descriptor's `sha256:` digest. sha512 digests are refused for now.
+  - `digest` — std-only SHA-256 and SHA-512, the two algorithms the OCI image spec
+    registers. `Digest::for_digest` picks the one a `sha256:`/`sha512:` digest names and is an
+    `io::Write`, so a blob can be hashed as it streams; `verify(digest, bytes)` checks a
+    downloaded blob against its descriptor's digest.
   - `http` — std-only HTTP/1.1 client: `Url` parsing, `GET` requests (CR/LF in header values
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
     on the header section. Bodies are capped too, before they are buffered: a 2xx body by the
@@ -159,7 +161,9 @@ image, unpack it, run it isolated with limits and networking.
   body before it is buffered (blobs at their descriptor size), and checking image names
   against the distribution grammar (registry host, repository separators, length), and
   decoding gzip from any `io::Read` instead of an in-memory slice, and streaming each
-  compressed layer blob to a staging file instead of memory done; the opt-in live Docker Hub
+  compressed layer blob to a staging file instead of memory, and verifying `sha512:` blob,
+  manifest and `diff_id` digests as well as `sha256:` (unit-tested; no public registry seen
+  serving sha512) done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)

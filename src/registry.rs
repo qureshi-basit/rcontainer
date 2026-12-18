@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use crate::auth::BearerChallenge;
-use crate::digest::{self, Sha256};
+use crate::digest::{self, Digest};
 use crate::gzip;
 use crate::http::{self, Response, Url};
 use crate::json::Value;
@@ -100,7 +100,7 @@ impl<T: Transport> Registry<T> {
     /// On error `out` may hold some or all of the bytes, unverified: callers must discard it.
     pub fn blob_to(&mut self, d: &Descriptor, out: &mut impl Write) -> io::Result<()> {
         let path = format!("/v2/{}/blobs/{}", self.reference.repository, d.digest);
-        let mut hashing = Hashing::new(out);
+        let mut hashing = Hashing::new(out, &d.digest)?;
         self.get(&path, "*/*", d.size, &mut hashing)
             .map_err(|e| io::Error::new(e.kind(), format!("blob {}: {e}", d.digest)))?;
         if hashing.len != d.size {
@@ -142,7 +142,7 @@ impl<T: Transport> Registry<T> {
             self.blob_to(layer, &mut blob)?;
             blob.rewind()?;
             let mut tar = staged_tar.create()?;
-            let mut hashing = Hashing::new(&mut tar);
+            let mut hashing = Hashing::new(&mut tar, diff_id)?;
             decompress(&layer.media_type, blob, &mut hashing)?;
             digest::verify_hash(diff_id, hashing.hash)
                 .map_err(|e| invalid(format!("layer {} diff_id: {e}", layer.digest)))?;
@@ -312,20 +312,21 @@ impl Drop for Staged {
     }
 }
 
-/// A writer that hashes and counts everything it passes on to `out`.
+/// A writer that hashes (with `expected`'s algorithm) and counts everything it passes on to
+/// `out`.
 struct Hashing<W> {
     out: W,
-    hash: Sha256,
+    hash: Digest,
     len: u64,
 }
 
 impl<W> Hashing<W> {
-    fn new(out: W) -> Self {
-        Hashing {
+    fn new(out: W, expected: &str) -> io::Result<Self> {
+        Ok(Hashing {
             out,
-            hash: Sha256::new(),
+            hash: Digest::for_digest(expected).map_err(invalid)?,
             len: 0,
-        }
+        })
     }
 }
 
@@ -750,6 +751,26 @@ mod tests {
         );
         // A manifest fetched by digest must hash to that digest.
         assert!(reg.resolve().unwrap_err().to_string().contains("digest"));
+    }
+
+    #[test]
+    fn verifies_sha512_blobs() {
+        let mut hash = Digest::for_digest(&format!("sha512:{}", "0".repeat(128))).unwrap();
+        hash.update(b"layer");
+        let desc = Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            digest: hash.finish_digest(),
+            size: 5,
+        };
+        let mut reg = fake("localhost:5000/app", &Log::default(), |_, _| {
+            resp(200, &[], b"layer")
+        });
+        assert_eq!(reg.blob(&desc).unwrap(), b"layer");
+        let mut reg = fake("localhost:5000/app", &Log::default(), |_, _| {
+            resp(200, &[], b"LAYER")
+        });
+        let err = reg.blob(&desc).unwrap_err();
+        assert!(err.to_string().contains("mismatch"), "{err}");
     }
 
     #[test]
