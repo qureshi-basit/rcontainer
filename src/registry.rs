@@ -4,7 +4,7 @@
 //! including the anonymous token dance and blob redirects, is tested without a network.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, Seek, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -17,13 +17,17 @@ use crate::manifest::{self, Descriptor, Manifest};
 use crate::reference::Reference;
 use crate::unpack::unpack;
 
-/// Sends one `GET` with the given headers and returns the whole response, refusing a 2xx body
-/// longer than the given byte count (see [`http::read_response`]).
-pub trait Transport: FnMut(&Url, &[(&str, &str)], u64) -> io::Result<Response> {}
-impl<F: FnMut(&Url, &[(&str, &str)], u64) -> io::Result<Response>> Transport for F {}
+/// Sends one `GET` with the given headers. A 2xx body streams into the writer, refused once it
+/// runs past the given byte count; any other status's body is returned in the response (see
+/// [`http::read_response_to`]).
+pub trait Transport:
+    FnMut(&Url, &[(&str, &str)], u64, &mut dyn Write) -> io::Result<Response>
+{
+}
+impl<F: FnMut(&Url, &[(&str, &str)], u64, &mut dyn Write) -> io::Result<Response>> Transport for F {}
 
-/// The real transport, `http::get`.
-pub type HttpGet = fn(&Url, &[(&str, &str)], u64) -> io::Result<Response>;
+/// The real transport, `http::get_to`.
+pub type HttpGet = fn(&Url, &[(&str, &str)], u64, &mut dyn Write) -> io::Result<Response>;
 
 /// Blob `GET`s usually redirect once to a CDN; more than this is a loop.
 const MAX_REDIRECTS: usize = 5;
@@ -42,9 +46,9 @@ pub struct Registry<T> {
 }
 
 impl Registry<HttpGet> {
-    /// A session that talks to the real registry with `http::get`.
+    /// A session that talks to the real registry with `http::get_to`.
     pub fn new(reference: Reference) -> Self {
-        Self::with_transport(reference, http::get)
+        Self::with_transport(reference, http::get_to)
     }
 }
 
@@ -83,24 +87,29 @@ impl<T: Transport> Registry<T> {
         }
     }
 
-    /// Downloads a blob (config or layer) and checks its size and digest. A body longer than
-    /// the descriptor's `size` is refused before it is buffered.
+    /// Downloads a blob (config or layer) into memory; see [`Registry::blob_to`].
     pub fn blob(&mut self, d: &Descriptor) -> io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        self.blob_to(d, &mut body)?;
+        Ok(body)
+    }
+
+    /// Streams a blob into `out`, hashing it on the way, then checks its size and digest.
+    /// A body longer than the descriptor's `size` is refused before the excess is read.
+    ///
+    /// On error `out` may hold some or all of the bytes, unverified: callers must discard it.
+    pub fn blob_to(&mut self, d: &Descriptor, out: &mut impl Write) -> io::Result<()> {
         let path = format!("/v2/{}/blobs/{}", self.reference.repository, d.digest);
-        let body = self
-            .get(&path, "*/*", d.size)
-            .map_err(|e| io::Error::new(e.kind(), format!("blob {}: {e}", d.digest)))?
-            .body;
-        if body.len() as u64 != d.size {
+        let mut hashing = Hashing::new(out);
+        self.get(&path, "*/*", d.size, &mut hashing)
+            .map_err(|e| io::Error::new(e.kind(), format!("blob {}: {e}", d.digest)))?;
+        if hashing.len != d.size {
             return Err(invalid(format!(
                 "blob {}: got {} bytes, descriptor says {}",
-                d.digest,
-                body.len(),
-                d.size
+                d.digest, hashing.len, d.size
             )));
         }
-        digest::verify(&d.digest, &body).map_err(invalid)?;
-        Ok(body)
+        digest::verify_hash(&d.digest, hashing.hash).map_err(invalid)
     }
 
     /// Pulls the image onto `rootfs`: each layer, bottom first, is downloaded, verified,
@@ -111,9 +120,10 @@ impl<T: Transport> Registry<T> {
     /// before a byte reaches the gzip parser, and the decompressed tar must match the
     /// config's `rootfs.diff_ids` entry before a byte reaches the rootfs.
     ///
-    /// The decompressed tar is hashed as it is written to a staging file beside the rootfs
-    /// (`<rootfs>.layer.tar`, removed afterwards), not held in memory: layers often unpack
-    /// to several times their compressed size. Not in `/tmp`, which is often RAM-backed.
+    /// Neither form of a layer is held in memory: the compressed blob is hashed as it
+    /// downloads to `<rootfs>.layer.blob`, and the decompressed tar as it is written to
+    /// `<rootfs>.layer.tar`. Both sit beside the rootfs (not in `/tmp`, which is often
+    /// RAM-backed) and are removed afterwards.
     pub fn pull(&mut self, rootfs: &Path) -> io::Result<(Vec<u8>, usize)> {
         let (config_desc, layers) = self.resolve()?;
         let config = self.blob(&config_desc)?;
@@ -125,21 +135,15 @@ impl<T: Transport> Registry<T> {
                 layers.len()
             )));
         }
-        let staged = Staged(staging_path(rootfs));
+        let staged_blob = Staged(staging_path(rootfs, "blob"));
+        let staged_tar = Staged(staging_path(rootfs, "tar"));
         for (layer, diff_id) in layers.iter().zip(&diff_ids) {
-            let blob = self.blob(layer)?;
-            let mut tar = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&staged.0)?;
-            let mut hashing = Hashing {
-                out: &mut tar,
-                hash: Sha256::new(),
-            };
-            decompress(&layer.media_type, &blob, &mut hashing)?;
-            drop(blob);
+            let mut blob = staged_blob.create()?;
+            self.blob_to(layer, &mut blob)?;
+            blob.rewind()?;
+            let mut tar = staged_tar.create()?;
+            let mut hashing = Hashing::new(&mut tar);
+            decompress(&layer.media_type, blob, &mut hashing)?;
             digest::verify_hash(diff_id, hashing.hash)
                 .map_err(|e| invalid(format!("layer {} diff_id: {e}", layer.digest)))?;
             tar.rewind()?;
@@ -154,7 +158,7 @@ impl<T: Transport> Registry<T> {
             "/v2/{}/manifests/{tag_or_digest}",
             self.reference.repository
         );
-        let body = self.get(&path, manifest::ACCEPT, MAX_DOCUMENT)?.body;
+        let body = self.document(&path, manifest::ACCEPT)?;
         // Tags can't contain ':', digests always do.
         if tag_or_digest.contains(':') {
             digest::verify(tag_or_digest, &body).map_err(invalid)?;
@@ -164,14 +168,28 @@ impl<T: Transport> Registry<T> {
         Manifest::parse(body).map_err(invalid)
     }
 
-    /// `GET`s an API path. On a 401, fetches an anonymous pull token and retries once.
+    /// `GET`s a small API document (manifest, index) into memory, capped at `MAX_DOCUMENT`.
+    fn document(&mut self, path: &str, accept: &str) -> io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        self.get(path, accept, MAX_DOCUMENT, &mut body)?;
+        Ok(body)
+    }
+
+    /// `GET`s an API path, streaming a 200 body into `sink`. On a 401, fetches an anonymous
+    /// pull token and retries once (a 401 writes nothing to `sink`).
     ///
     /// A 401 while holding a token means it expired (Docker Hub's last 300 s, shorter than a
     /// big pull), so it is replaced. One retry per request: a registry that keeps refusing
     /// fails here instead of looping.
-    fn get(&mut self, path: &str, accept: &str, max_body: u64) -> io::Result<Response> {
+    fn get(
+        &mut self,
+        path: &str,
+        accept: &str,
+        max_body: u64,
+        sink: &mut dyn Write,
+    ) -> io::Result<()> {
         let url = format!("{}{path}", self.base);
-        let mut resp = self.send(&url, accept, max_body)?;
+        let mut resp = self.send(&url, accept, max_body, sink)?;
         if resp.status == 401 {
             // Repeated headers mean the same as one comma-joined list (RFC 7230 §3.2.2), and a
             // registry may send `Basic` and `Bearer` challenges separately.
@@ -188,24 +206,26 @@ impl<T: Transport> Registry<T> {
             // Drop the stale token first: `send` would otherwise attach it to the token request.
             self.token = None;
             self.token = Some(self.fetch_token(&challenge)?);
-            resp = self.send(&url, accept, max_body)?;
+            resp = self.send(&url, accept, max_body, sink)?;
         }
+        // Another 2xx (say 206) may already have streamed into `sink`; the caller discards it.
         if resp.status != 200 {
             return Err(io::Error::other(format!("GET {url}: HTTP {}", resp.status)));
         }
-        Ok(resp)
+        Ok(())
     }
 
     fn fetch_token(&mut self, challenge: &BearerChallenge) -> io::Result<String> {
         let url = challenge.token_url(&self.reference);
-        let resp = self.send(&url, "application/json", MAX_DOCUMENT)?;
+        let mut body = Vec::new();
+        let resp = self.send(&url, "application/json", MAX_DOCUMENT, &mut body)?;
         if resp.status != 200 {
             return Err(io::Error::other(format!(
                 "token {url}: HTTP {}",
                 resp.status
             )));
         }
-        let doc = std::str::from_utf8(&resp.body)
+        let doc = std::str::from_utf8(&body)
             .map_err(|_| invalid("token response is not UTF-8".into()))
             .and_then(|s| Value::parse(s).map_err(invalid))?;
         // Docker's token spec allows either name.
@@ -218,7 +238,13 @@ impl<T: Transport> Registry<T> {
 
     /// One request, following redirects. The token is only sent to the API host itself: a
     /// CDN that a blob redirects to must not see it (S3 even rejects the extra header).
-    fn send(&mut self, url: &str, accept: &str, max_body: u64) -> io::Result<Response> {
+    fn send(
+        &mut self,
+        url: &str,
+        accept: &str,
+        max_body: u64,
+        sink: &mut dyn Write,
+    ) -> io::Result<Response> {
         let mut url = Url::parse(url).map_err(invalid)?;
         let origin = (url.https, url.host.clone(), url.port);
         for _ in 0..=MAX_REDIRECTS {
@@ -231,7 +257,8 @@ impl<T: Transport> Registry<T> {
             if let Some(auth) = &auth {
                 headers.push(("Authorization", auth));
             }
-            let resp = (self.transport)(&url, &headers, max_body)?;
+            // Only a 2xx body reaches `sink`, so redirects leave it untouched.
+            let resp = (self.transport)(&url, &headers, max_body, sink)?;
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }
@@ -256,15 +283,27 @@ impl<T: Transport> Registry<T> {
     }
 }
 
-/// Where `pull` stages a layer's tar: `<rootfs>.layer.tar`, on the same disk as the rootfs.
-fn staging_path(rootfs: &Path) -> PathBuf {
+/// Where `pull` stages a layer: `<rootfs>.layer.<ext>`, on the same disk as the rootfs.
+fn staging_path(rootfs: &Path, ext: &str) -> PathBuf {
     let mut name = rootfs.as_os_str().to_owned();
-    name.push(".layer.tar");
+    name.push(format!(".layer.{ext}"));
     PathBuf::from(name)
 }
 
 /// A staged layer file, removed when dropped, so a failed pull doesn't leave it behind.
 struct Staged(PathBuf);
+
+impl Staged {
+    /// Opens the file empty, for writing and then reading back.
+    fn create(&self) -> io::Result<File> {
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&self.0)
+    }
+}
 
 impl Drop for Staged {
     fn drop(&mut self) {
@@ -273,16 +312,28 @@ impl Drop for Staged {
     }
 }
 
-/// A writer that hashes everything it passes on to `out`.
+/// A writer that hashes and counts everything it passes on to `out`.
 struct Hashing<W> {
     out: W,
     hash: Sha256,
+    len: u64,
+}
+
+impl<W> Hashing<W> {
+    fn new(out: W) -> Self {
+        Hashing {
+            out,
+            hash: Sha256::new(),
+            len: 0,
+        }
+    }
 }
 
 impl<W: Write> Write for Hashing<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.out.write(buf)?;
         self.hash.update(&buf[..n]);
+        self.len += n as u64;
         Ok(n)
     }
 
@@ -293,11 +344,11 @@ impl<W: Write> Write for Hashing<W> {
 
 /// Writes a layer blob to `out` as a tar stream according to its media type: OCI `...tar`
 /// and `...tar+gzip`, and Docker's `...diff.tar.gzip`. zstd layers are refused for now.
-fn decompress(media_type: &str, blob: &[u8], out: &mut impl Write) -> io::Result<()> {
+fn decompress(media_type: &str, mut blob: impl Read, out: &mut impl Write) -> io::Result<()> {
     if media_type.ends_with("+gzip") || media_type.ends_with(".tar.gzip") {
         gzip::gunzip_to(blob, out).map(drop)
     } else if media_type.ends_with(".tar") {
-        out.write_all(blob)
+        io::copy(&mut blob, out).map(drop)
     } else {
         Err(invalid(format!(
             "unsupported layer media type {media_type}"
@@ -359,7 +410,7 @@ mod tests {
     }
 
     /// A registry whose routes answer from `route(url, authorization)`, logging each request.
-    /// Answers go over the wire format and back through `http::read_response`, so body limits
+    /// Answers go over the wire format and back through `http::read_response_to`, so body limits
     /// apply as they would on a socket.
     fn fake(
         reference: &str,
@@ -367,24 +418,25 @@ mod tests {
         route: impl Fn(&str, Option<&str>) -> io::Result<Response>,
     ) -> Registry<impl Transport> {
         let seen = log.clone();
-        let transport = move |url: &Url, headers: &[(&str, &str)], max_body: u64| {
-            let auth = headers
-                .iter()
-                .find(|(n, _)| *n == "Authorization")
-                .map(|(_, v)| v.to_string());
-            let url = url_string(url);
-            let r = route(&url, auth.as_deref()).and_then(|r| {
-                let mut raw = format!("HTTP/1.1 {} X\r\n", r.status);
-                for (name, value) in &r.headers {
-                    raw.push_str(&format!("{name}: {value}\r\n"));
-                }
-                raw.push_str(&format!("Content-Length: {}\r\n\r\n", r.body.len()));
-                let raw = [raw.as_bytes(), &r.body].concat();
-                http::read_response(&raw[..], max_body)
-            });
-            seen.borrow_mut().push((url, auth));
-            r
-        };
+        let transport =
+            move |url: &Url, headers: &[(&str, &str)], max_body: u64, sink: &mut dyn Write| {
+                let auth = headers
+                    .iter()
+                    .find(|(n, _)| *n == "Authorization")
+                    .map(|(_, v)| v.to_string());
+                let url = url_string(url);
+                let r = route(&url, auth.as_deref()).and_then(|r| {
+                    let mut raw = format!("HTTP/1.1 {} X\r\n", r.status);
+                    for (name, value) in &r.headers {
+                        raw.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    raw.push_str(&format!("Content-Length: {}\r\n\r\n", r.body.len()));
+                    let raw = [raw.as_bytes(), &r.body].concat();
+                    http::read_response_to(&raw[..], max_body, sink)
+                });
+                seen.borrow_mut().push((url, auth));
+                r
+            };
         let reference = Reference::parse(reference).unwrap();
         Registry::with_transport(reference, transport)
     }
@@ -505,15 +557,15 @@ mod tests {
             resp(401, &[("WWW-Authenticate", challenge)], b"")
         });
 
-        assert_eq!(reg.get(path, "*/*", MAX_DOCUMENT).unwrap().body, b"ok");
+        assert_eq!(reg.document(path, "*/*").unwrap(), b"ok");
         assert_eq!(reg.token.as_deref(), Some("t1"));
 
         *valid.borrow_mut() = None; // t1 expires mid-pull
-        assert_eq!(reg.get(path, "*/*", MAX_DOCUMENT).unwrap().body, b"ok");
+        assert_eq!(reg.document(path, "*/*").unwrap(), b"ok");
         assert_eq!(reg.token.as_deref(), Some("t2"));
 
         *refuse.borrow_mut() = true;
-        let err = reg.get(path, "*/*", MAX_DOCUMENT).unwrap_err().to_string();
+        let err = reg.document(path, "*/*").unwrap_err().to_string();
         assert!(err.ends_with("HTTP 401"), "{err}");
         assert_eq!(*issued.borrow(), 3, "one fresh token per request, no loop");
 
@@ -588,7 +640,43 @@ mod tests {
         let err = reg.pull(&tmp.0).unwrap_err();
         assert!(err.to_string().contains("diff_id"), "{err}");
         assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 0);
-        assert!(!staging_path(&tmp.0).exists(), "staged tar left behind");
+        assert_no_staged_files(&tmp.0);
+    }
+
+    fn assert_no_staged_files(rootfs: &Path) {
+        for ext in ["blob", "tar"] {
+            let path = staging_path(rootfs, ext);
+            assert!(!path.exists(), "{} left behind", path.display());
+        }
+    }
+
+    #[test]
+    fn pull_refuses_a_tampered_layer_blob() {
+        use crate::unpack::tests::TempDir;
+
+        // The manifest names the real blobs, but the registry serves a different base layer.
+        let ids = true_diff_ids();
+        let (reg, _) = two_layer_registry([&ids[0], &ids[1]]);
+        let [base, _] = layer_blobs();
+        let base_digest = digest::sha256_digest(&base);
+        let mut forged = base.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        let mut transport = reg.transport;
+        let mut reg = Registry::with_transport(
+            reg.reference,
+            move |url: &Url, h: &[(&str, &str)], max: u64, sink: &mut dyn Write| {
+                if url.target.ends_with(&base_digest) {
+                    sink.write_all(&forged)?;
+                    return resp(200, &[], b"");
+                }
+                transport(url, h, max, sink)
+            },
+        );
+        let tmp = TempDir::new("pull-tampered");
+        let err = reg.pull(&tmp.0).unwrap_err();
+        assert!(err.to_string().contains("digest mismatch"), "{err}");
+        assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 0);
+        assert_no_staged_files(&tmp.0);
     }
 
     #[test]
@@ -617,7 +705,7 @@ mod tests {
         let (mut reg, config) = two_layer_registry([&ids[0], &ids[1]]);
         let tmp = TempDir::new("pull");
         assert_eq!(reg.pull(&tmp.0).unwrap(), (config, 2));
-        assert!(!staging_path(&tmp.0).exists(), "staged tar left behind");
+        assert_no_staged_files(&tmp.0);
         let pkg = tmp.0.join("fixture-0.1.0");
         assert!(pkg.join("Cargo.toml").is_file(), "base layer unpacked");
         assert!(
@@ -751,20 +839,12 @@ mod tests {
             );
             resp(401, &[basic, bearer], b"")
         });
-        assert_eq!(
-            reg.get("/v2/app/tags/list", "*/*", MAX_DOCUMENT)
-                .unwrap()
-                .body,
-            b"ok"
-        );
+        assert_eq!(reg.document("/v2/app/tags/list", "*/*").unwrap(), b"ok");
 
         let mut reg = fake("registry.example/app", &Log::default(), |_, _| {
             resp(401, &[], b"")
         });
-        let err = reg
-            .get("/v2/", "*/*", MAX_DOCUMENT)
-            .unwrap_err()
-            .to_string();
+        let err = reg.document("/v2/", "*/*").unwrap_err().to_string();
         assert!(err.contains("without WWW-Authenticate"), "{err}");
     }
 }

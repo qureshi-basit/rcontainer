@@ -91,11 +91,15 @@ pub struct Response {
 impl Response {
     /// First header named `name`, compared case-insensitively.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        header(&self.headers, name)
     }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 /// Writes a `GET` request for `url` with extra `headers` (e.g. `Accept`, `Authorization`).
@@ -125,6 +129,23 @@ pub fn write_request(mut w: impl Write, url: &Url, headers: &[(&str, &str)]) -> 
 /// the server can't make us buffer more than the caller expects. Other statuses only carry
 /// error text or redirect notes, so their bodies are capped at `MAX_HEAD`.
 pub fn read_response(r: impl BufRead, max_body: u64) -> io::Result<Response> {
+    let mut body = Vec::new();
+    let mut resp = read_response_to(r, max_body, &mut body)?;
+    if (200..300).contains(&resp.status) {
+        resp.body = body;
+    }
+    Ok(resp)
+}
+
+/// Like [`read_response`], but a 2xx body is copied into `sink` as it arrives (and
+/// `Response::body` stays empty), so a large blob never has to fit in memory. Other statuses'
+/// small bodies are still buffered in `Response::body`. On a truncated or oversized body,
+/// `sink` may already hold part of it.
+pub fn read_response_to(
+    r: impl BufRead,
+    max_body: u64,
+    sink: &mut dyn Write,
+) -> io::Result<Response> {
     let mut head = r.take(MAX_HEAD);
     let status_line = read_line(&mut head)?;
     let mut parts = status_line.splitn(3, ' ');
@@ -158,26 +179,24 @@ pub fn read_response(r: impl BufRead, max_body: u64) -> io::Result<Response> {
     if (100..200).contains(&status) || status == 204 || status == 304 {
         return Ok(resp);
     }
-    let max = if (200..300).contains(&status) {
-        max_body
+    let (max, out): (u64, &mut dyn Write) = if (200..300).contains(&status) {
+        (max_body, sink)
     } else {
-        MAX_HEAD
+        (MAX_HEAD, &mut resp.body)
     };
-    if let Some(te) = resp.header("Transfer-Encoding") {
+    if let Some(te) = header(&resp.headers, "Transfer-Encoding") {
         if !te.eq_ignore_ascii_case("chunked") {
             return Err(invalid(format!("unsupported Transfer-Encoding {te:?}")));
         }
-        resp.body = read_chunked(&mut r, max)?;
-    } else if let Some(len) = resp.header("Content-Length") {
+        read_chunked(&mut r, max, out)?;
+    } else if let Some(len) = header(&resp.headers, "Content-Length") {
         let len: u64 = len
             .parse()
             .map_err(|_| invalid(format!("bad Content-Length {len:?}")))?;
         if len > max {
             return Err(too_big(max));
         }
-        // Don't preallocate `len`: the server picks it.
-        r.take(len).read_to_end(&mut resp.body)?;
-        if resp.body.len() as u64 != len {
+        if io::copy(&mut r.take(len), out)? != len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "body shorter than Content-Length",
@@ -185,8 +204,7 @@ pub fn read_response(r: impl BufRead, max_body: u64) -> io::Result<Response> {
         }
     } else {
         // One byte past the limit tells "exactly max" from "more than max".
-        r.take(max.saturating_add(1)).read_to_end(&mut resp.body)?;
-        if resp.body.len() as u64 > max {
+        if io::copy(&mut r.take(max.saturating_add(1)), out)? > max {
             return Err(too_big(max));
         }
     }
@@ -203,13 +221,28 @@ fn too_big(max: u64) -> io::Error {
 /// No redirects are followed, so callers see 3xx responses themselves. `max_body` bounds a
 /// 2xx body as in [`read_response`].
 pub fn get(url: &Url, headers: &[(&str, &str)], max_body: u64) -> io::Result<Response> {
+    let mut body = Vec::new();
+    let mut resp = get_to(url, headers, max_body, &mut body)?;
+    if (200..300).contains(&resp.status) {
+        resp.body = body;
+    }
+    Ok(resp)
+}
+
+/// Like [`get`], but a 2xx body streams into `sink` as in [`read_response_to`].
+pub fn get_to(
+    url: &Url,
+    headers: &[(&str, &str)],
+    max_body: u64,
+    sink: &mut dyn Write,
+) -> io::Result<Response> {
     static WEB_PKI: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     let tls = WEB_PKI.get_or_init(|| {
         tls_config(RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         })
     });
-    get_with(url, headers, max_body, tls)
+    get_with(url, headers, max_body, tls, sink)
 }
 
 /// TLS 1.2/1.3 client settings trusting only `roots`.
@@ -350,11 +383,12 @@ fn get_with(
     headers: &[(&str, &str)],
     max_body: u64,
     tls: &Arc<ClientConfig>,
+    sink: &mut dyn Write,
 ) -> io::Result<Response> {
     let tcp = connect(url)?;
     if !url.https {
         write_request(&tcp, url, headers)?;
-        return read_response(BufReader::new(tcp), max_body);
+        return read_response_to(BufReader::new(tcp), max_body, sink);
     }
     // An IP-literal host is checked against the certificate's IP SANs, a name against DNS SANs.
     let name = ServerName::try_from(url.host.clone())
@@ -363,27 +397,29 @@ fn get_with(
     // The handshake runs on first write; a bad certificate surfaces there as InvalidData.
     let mut stream = StreamOwned::new(conn, tcp);
     write_request(&mut stream, url, headers)?;
-    read_response(BufReader::new(stream), max_body)
+    read_response_to(BufReader::new(stream), max_body, sink)
 }
 
-/// Decodes a `chunked` body: `<hex size>[;ext]\r\n<data>\r\n` ... `0\r\n<trailers>\r\n`.
-fn read_chunked(r: &mut impl BufRead, max: u64) -> io::Result<Vec<u8>> {
-    let mut body = Vec::new();
+/// Decodes a `chunked` body (`<hex size>[;ext]\r\n<data>\r\n` ... `0\r\n<trailers>\r\n`)
+/// into `out`.
+fn read_chunked(r: &mut impl BufRead, max: u64, out: &mut dyn Write) -> io::Result<()> {
+    let mut total = 0;
     loop {
         let line = read_line(&mut r.take(MAX_HEAD))?;
         let size = line.split(';').next().unwrap_or("").trim();
         let size = u64::from_str_radix(size, 16)
             .map_err(|_| invalid(format!("bad chunk size {line:?}")))?;
-        if size > max - body.len() as u64 {
+        if size > max - total {
             return Err(too_big(max));
         }
         if size == 0 {
             // Trailers are ignored; read up to the blank line that ends the message.
             while !read_line(&mut r.take(MAX_HEAD))?.is_empty() {}
-            return Ok(body);
+            return Ok(());
         }
-        let got = r.take(size).read_to_end(&mut body)?;
-        if got as u64 != size || !read_line(&mut r.take(2))?.is_empty() {
+        let got = io::copy(&mut r.take(size), out)?;
+        total += got;
+        if got != size || !read_line(&mut r.take(2))?.is_empty() {
             return Err(invalid("truncated or malformed chunk".into()));
         }
     }
@@ -709,20 +745,46 @@ mod tests {
     }
 
     #[test]
+    fn read_response_to_streams_only_success_bodies() {
+        for framing in [
+            "Content-Length: 5\r\n\r\nhello",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n",
+            "\r\nhello",
+        ] {
+            let mut sink = Vec::new();
+            let raw = format!("HTTP/1.1 200 OK\r\n{framing}");
+            let resp = read_response_to(raw.as_bytes(), 5, &mut sink).unwrap();
+            assert_eq!((sink.as_slice(), resp.body.len()), (&b"hello"[..], 0));
+
+            // Error text stays in the response, out of the caller's file.
+            let mut sink = Vec::new();
+            let raw = format!("HTTP/1.1 404 Not Found\r\n{framing}");
+            let resp = read_response_to(raw.as_bytes(), 5, &mut sink).unwrap();
+            assert_eq!((sink.len(), resp.body.as_slice()), (0, &b"hello"[..]));
+
+            let raw = format!("HTTP/1.1 200 OK\r\n{framing}");
+            let err = read_response_to(raw.as_bytes(), 4, &mut io::sink()).unwrap_err();
+            assert!(err.to_string().contains("larger than 4"), "{err}");
+        }
+    }
+
+    #[test]
     fn https_get_with_trusted_cert() {
         let (port, cert, server) = tls_server();
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
 
         let url = Url::parse(&format!("https://localhost:{port}/v2/")).unwrap();
+        let mut body = Vec::new();
         let resp = get_with(
             &url,
             &[("Accept", "application/json")],
             2,
             &tls_config(roots),
+            &mut body,
         )
         .unwrap();
-        assert_eq!((resp.status, resp.body.as_slice()), (200, &b"{}"[..]));
+        assert_eq!((resp.status, body.as_slice()), (200, &b"{}"[..]));
         let req = server.join().unwrap().unwrap();
         assert!(req.starts_with(&format!("GET /v2/ HTTP/1.1\r\nHost: localhost:{port}\r\n")));
     }
@@ -742,7 +804,7 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let err = get_with(&url, &[], 2, &tls_config(roots)).unwrap_err();
+        let err = get_with(&url, &[], 2, &tls_config(roots), &mut io::sink()).unwrap_err();
         assert!(err.to_string().contains("not valid for name"), "{err}");
         assert!(server.join().unwrap().is_err());
     }
