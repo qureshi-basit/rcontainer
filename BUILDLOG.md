@@ -850,3 +850,43 @@ green even when that step failed. Check your CI's exit codes, not just the badge
 **Next step**
 A human checks the latest CI run on `main`, now with all gates enforced. If it's green, mark
 M2 done in the README and start M3 (cgroups v2).
+
+## 2026-12-18 — M2: stream decompressed layers to disk instead of memory
+
+**What changed**
+- `gzip::gunzip_to(&[u8], &mut impl Write)` decodes through a `Window` that keeps the last
+  32 KiB of output (DEFLATE's maximum back-reference distance) and writes older bytes out in
+  ~96 KiB chunks. CRC-32 is now updated incrementally as bytes leave the window. `gunzip`
+  (into a `Vec`) is a three-line wrapper over it.
+- `Registry::pull` no longer holds each decompressed tar in a `Vec`. It writes the tar to
+  `<rootfs>.layer.tar` through a `Hashing` writer, checks the SHA-256 against the config's
+  `diff_id`, and only then rewinds and unpacks from the file. A `Drop` guard removes the
+  staging file on success and on every error path. The tests now assert it is gone.
+- New test: a small fixed-Huffman encoder in the test module builds a ~300 KB member whose
+  1 000 matches each copy from exactly 32 768 bytes back, so every copy reads bytes that are
+  only still in memory because the window kept them. A second member that tries to reach
+  back into the first is rejected.
+- fmt, clippy `-D warnings` and 73 unit tests pass. The live Docker Hub pulls (`alpine:3.21`
+  and multi-layer `python:3.13-alpine3.21`) passed again, without root, in 19.6 s.
+
+**Why this step**
+M2's exit check (a green CI run on `main`) still can't be read from this session. Of the
+remaining `shortcut:` notes, the in-memory gzip was the only one that could make a real
+`linux/amd64` pull fail: a 1 GB layer that unpacks to 3 GB needed ~4 GB of RAM. Earlier
+entries kept it on purpose, because the `diff_id` must be checked before any byte reaches the
+rootfs. Staging the tar in a file next to the rootfs keeps that guarantee and drops peak
+memory to about one compressed layer. Staging goes beside the rootfs, not in `/tmp`, because
+`/tmp` is often tmpfs, which would put the bytes back in RAM.
+
+**Gotcha worth sharing**
+A streaming DEFLATE decoder can't keep "bytes since the member started" as its only check
+on back-references. After a flush, the buffer holds only the window, and at a gzip member
+boundary it is empty while the previous member's bytes are already gone. The guard has to be
+two separate facts: `distance <= bytes produced in this member` (the format rule) and
+`distance <= 32 KiB <= bytes kept` (the memory rule). In the old all-in-memory decoder, one
+subtraction (`out.len() - begin`) covered both, so the second rule was easy to miss.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2). The compressed blob is still held in memory; streaming the download itself to
+disk is the follow-up if compressed layers ever outgrow RAM.

@@ -4,28 +4,119 @@
 //! The Huffman decoder follows the canonical-code approach of zlib's `puff.c`: codes are
 //! decoded one bit at a time from per-length counts, which is short and easy to check.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
-/// Decompresses a gzip stream (one or more concatenated members) and verifies each member's
-/// CRC-32 and length.
+/// Decompresses a gzip stream into memory; see [`gunzip_to`].
 pub fn gunzip(mut input: impl Read) -> io::Result<Vec<u8>> {
-    // shortcut: holds the whole layer in memory, compressed and decompressed; switch to a
-    // streaming reader with a 32 KiB window if layers outgrow RAM.
     let mut data = Vec::new();
     input.read_to_end(&mut data)?;
     let mut out = Vec::new();
+    gunzip_to(&data, &mut out)?;
+    Ok(out)
+}
+
+/// Decompresses a gzip stream (one or more concatenated members) into `out`, verifying each
+/// member's CRC-32 and length. Returns the number of bytes written.
+///
+/// Only the last 32 KiB of output (DEFLATE's maximum back-reference distance) is kept in
+/// memory, so a multi-GB layer can be decoded straight to disk. On error, `out` may already
+/// hold a prefix of the data: callers must not trust it until this returns `Ok`.
+///
+/// shortcut: the compressed input is a slice, held in memory by the caller; read it through
+/// a buffered `Read` if compressed layers outgrow RAM too.
+pub fn gunzip_to(data: &[u8], out: &mut impl Write) -> io::Result<u64> {
+    let mut window = Window {
+        out,
+        buf: Vec::with_capacity(FLUSH_AT + 258),
+        crc: !0,
+        len: 0,
+    };
+    let mut total = 0;
     let mut pos = 0;
     loop {
-        pos = member(&data, pos, &mut out)?;
+        pos = member(data, pos, &mut window)?;
+        total += window.len;
         if pos == data.len() {
-            return Ok(out);
+            return Ok(total);
         }
     }
 }
 
+/// DEFLATE's largest back-reference distance (RFC 1951 3.2.5).
+const WINDOW: usize = 32 * 1024;
+/// Output is written out once this much is buffered, keeping the last `WINDOW` bytes.
+const FLUSH_AT: usize = 4 * WINDOW;
+
+/// The decoder's output: a buffer holding at least the last `WINDOW` bytes of the current
+/// member (all of it until the first flush), with older bytes already written to `out`.
+/// `crc` (pre-inverted) and `len` cover the bytes of the current member written to `out`
+/// and counted so far respectively.
+struct Window<'a, W> {
+    out: &'a mut W,
+    buf: Vec<u8>,
+    crc: u32,
+    len: u64,
+}
+
+impl<W: Write> Window<'_, W> {
+    fn push(&mut self, byte: u8) -> io::Result<()> {
+        self.buf.push(byte);
+        self.len += 1;
+        self.maybe_flush()
+    }
+
+    fn extend(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.buf.extend_from_slice(bytes);
+        self.len += bytes.len() as u64;
+        self.maybe_flush()
+    }
+
+    /// Appends `len` bytes copied from `distance` bytes back. Byte by byte on purpose: a
+    /// reference may overlap the bytes it is producing (distance 1, length 100 repeats one
+    /// byte 100 times).
+    fn copy(&mut self, distance: usize, len: usize) -> io::Result<()> {
+        // `len` counts this member only, so a reference can't reach into the previous one.
+        // `distance <= WINDOW` (from the code tables) keeps `from` inside `buf` after a flush.
+        if distance as u64 > self.len {
+            return Err(invalid("deflate: distance reaches before start of data"));
+        }
+        let from = self.buf.len() - distance;
+        for k in from..from + len {
+            self.buf.push(self.buf[k]);
+        }
+        self.len += len as u64;
+        self.maybe_flush()
+    }
+
+    fn maybe_flush(&mut self) -> io::Result<()> {
+        if self.buf.len() >= FLUSH_AT {
+            self.write_out(self.buf.len() - WINDOW)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the oldest `n` buffered bytes to `out` and drops them from the buffer.
+    fn write_out(&mut self, n: usize) -> io::Result<()> {
+        self.crc = crc32_update(self.crc, &self.buf[..n]);
+        self.out.write_all(&self.buf[..n])?;
+        self.buf.drain(..n);
+        Ok(())
+    }
+
+    /// Ends a member: writes out everything buffered and returns its CRC-32 and length
+    /// (modulo 2^32, as gzip's ISIZE stores it), resetting both for the next member.
+    fn finish_member(&mut self) -> io::Result<(u32, u32)> {
+        self.write_out(self.buf.len())?;
+        let crc = !std::mem::replace(&mut self.crc, !0);
+        // ISIZE is the length modulo 2^32, so the truncating cast is the intended comparison.
+        let len = self.len as u32;
+        Ok((crc, len))
+    }
+}
+
 /// Decodes the gzip member at `data[start..]` into `out`, returning where the next one starts.
-fn member(data: &[u8], start: usize, out: &mut Vec<u8>) -> io::Result<usize> {
-    let begin = out.len();
+fn member<W: Write>(data: &[u8], start: usize, out: &mut Window<W>) -> io::Result<usize> {
+    out.len = 0;
     let mut bits = Bits {
         data,
         pos: header(data, start)?,
@@ -38,11 +129,11 @@ fn member(data: &[u8], start: usize, out: &mut Vec<u8>) -> io::Result<usize> {
             0 => stored(&mut bits, out)?,
             1 => {
                 let (lit, dist) = fixed_codes()?;
-                codes(&mut bits, out, begin, &lit, &dist)?;
+                codes(&mut bits, out, &lit, &dist)?;
             }
             2 => {
                 let (lit, dist) = dynamic_codes(&mut bits)?;
-                codes(&mut bits, out, begin, &lit, &dist)?;
+                codes(&mut bits, out, &lit, &dist)?;
             }
             _ => return Err(invalid("deflate: invalid block type")),
         }
@@ -55,11 +146,11 @@ fn member(data: &[u8], start: usize, out: &mut Vec<u8>) -> io::Result<usize> {
     let trailer = data.get(pos..pos + 8).ok_or_else(truncated)?;
     let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    if crc32(&out[begin..]) != crc {
+    let (actual_crc, actual_size) = out.finish_member()?;
+    if actual_crc != crc {
         return Err(invalid("gzip: CRC-32 mismatch"));
     }
-    // ISIZE is the length modulo 2^32, so the truncating cast is the intended comparison.
-    if (out.len() - begin) as u32 != size {
+    if actual_size != size {
         return Err(invalid("gzip: length mismatch"));
     }
     Ok(pos + 8)
@@ -121,7 +212,7 @@ impl Bits<'_> {
 }
 
 /// Copies a stored (uncompressed) block, which starts at the next byte boundary.
-fn stored(bits: &mut Bits, out: &mut Vec<u8>) -> io::Result<()> {
+fn stored<W: Write>(bits: &mut Bits, out: &mut Window<W>) -> io::Result<()> {
     bits.buf = 0;
     bits.n = 0;
     let p = bits.pos;
@@ -131,7 +222,7 @@ fn stored(bits: &mut Bits, out: &mut Vec<u8>) -> io::Result<()> {
         return Err(invalid("deflate: stored block length check failed"));
     }
     let end = p + 4 + usize::from(len);
-    out.extend_from_slice(bits.data.get(p + 4..end).ok_or_else(truncated)?);
+    out.extend(bits.data.get(p + 4..end).ok_or_else(truncated)?)?;
     bits.pos = end;
     Ok(())
 }
@@ -258,19 +349,17 @@ const DIST_EXTRA: [u32; 30] = [
     13,
 ];
 
-/// Decodes literals and (length, distance) back-references until end-of-block. `begin` is
-/// where this gzip member's output starts: a reference may not reach before it.
-fn codes(
+/// Decodes literals and (length, distance) back-references until end-of-block.
+fn codes<W: Write>(
     bits: &mut Bits,
-    out: &mut Vec<u8>,
-    begin: usize,
+    out: &mut Window<W>,
     lit: &Huffman,
     dist: &Huffman,
 ) -> io::Result<()> {
     loop {
         let sym = usize::from(lit.decode(bits)?);
         if sym < 256 {
-            out.push(sym as u8);
+            out.push(sym as u8)?;
             continue;
         }
         if sym == 256 {
@@ -286,20 +375,19 @@ fn codes(
             return Err(invalid("deflate: invalid distance symbol"));
         }
         let distance = usize::from(DIST_BASE[d]) + bits.need(DIST_EXTRA[d])? as usize;
-        if distance > out.len() - begin {
-            return Err(invalid("deflate: distance reaches before start of data"));
-        }
-        // Byte by byte on purpose: a reference may overlap the bytes it is producing
-        // (distance 1, length 100 repeats one byte 100 times).
-        let from = out.len() - distance;
-        for k in from..from + len {
-            out.push(out[k]);
-        }
+        out.copy(distance, len)?;
     }
 }
 
 /// CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320) as used by gzip.
+#[cfg(test)]
 fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(!0, data)
+}
+
+/// Feeds `data` into a running CRC-32 kept in its pre-inverted form: start from `!0` and
+/// invert the final value.
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut i = 0;
@@ -319,7 +407,7 @@ fn crc32(data: &[u8]) -> u32 {
         }
         table
     };
-    !data.iter().fold(!0u32, |c, &b| {
+    data.iter().fold(crc, |c, &b| {
         TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8)
     })
 }
@@ -361,6 +449,131 @@ mod tests {
         gz.extend(crc32(&all).to_le_bytes());
         gz.extend((all.len() as u32).to_le_bytes());
         gz
+    }
+
+    /// A minimal fixed-Huffman DEFLATE encoder, so tests can place back-references exactly.
+    #[derive(Default)]
+    struct Encoder {
+        out: Vec<u8>,
+        buf: u64,
+        n: u32,
+    }
+
+    enum Op {
+        Literal(u8),
+        Match { len: usize, distance: usize },
+    }
+
+    impl Encoder {
+        /// Writes `count` bits of `value`, least significant first (DEFLATE's bit order).
+        fn bits(&mut self, value: u32, count: u32) {
+            self.buf |= u64::from(value) << self.n;
+            self.n += count;
+            while self.n >= 8 {
+                self.out.push(self.buf as u8);
+                self.buf >>= 8;
+                self.n -= 8;
+            }
+        }
+
+        /// Writes a Huffman code, which DEFLATE packs most significant bit first.
+        fn code(&mut self, code: u32, len: u32) {
+            self.bits(code.reverse_bits() >> (32 - len), len);
+        }
+
+        fn symbol(&mut self, sym: u16) {
+            let sym = u32::from(sym);
+            match sym {
+                0..=143 => self.code(0x30 + sym, 8),
+                144..=255 => self.code(0x190 + sym - 144, 9),
+                256..=279 => self.code(sym - 256, 7),
+                _ => self.code(0xc0 + sym - 280, 8),
+            }
+        }
+
+        /// One gzip member holding a single fixed-Huffman block, and the data it decodes to.
+        fn member(ops: &[Op]) -> (Vec<u8>, Vec<u8>) {
+            let mut e = Encoder::default();
+            let mut data = Vec::new();
+            e.bits(1, 1); // BFINAL
+            e.bits(1, 2); // BTYPE = fixed Huffman
+            for op in ops {
+                match *op {
+                    Op::Literal(b) => {
+                        e.symbol(u16::from(b));
+                        data.push(b);
+                    }
+                    Op::Match { len, distance } => {
+                        let i = LEN_BASE
+                            .iter()
+                            .rposition(|&b| usize::from(b) <= len)
+                            .unwrap();
+                        e.symbol(257 + i as u16);
+                        e.bits((len - usize::from(LEN_BASE[i])) as u32, LEN_EXTRA[i]);
+                        let d = DIST_BASE
+                            .iter()
+                            .rposition(|&b| usize::from(b) <= distance)
+                            .unwrap();
+                        e.code(d as u32, 5);
+                        e.bits((distance - usize::from(DIST_BASE[d])) as u32, DIST_EXTRA[d]);
+                        for _ in 0..len {
+                            // A deliberately bad distance still encodes (as zeros here).
+                            let at = data.len().checked_sub(distance);
+                            data.push(at.map_or(0, |k| data[k]));
+                        }
+                    }
+                }
+            }
+            e.symbol(256);
+            e.bits(0, 7); // pad to a byte boundary
+            let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+            gz.extend(&e.out);
+            gz.extend(crc32(&data).to_le_bytes());
+            gz.extend((data.len() as u32).to_le_bytes());
+            (gz, data)
+        }
+    }
+
+    #[test]
+    fn streams_back_references_across_flushes() {
+        // 40 000 pseudo-random literals, then copies from the full 32 KiB back: ~300 KB of
+        // output, so the window is flushed several times mid-member and every copy reads
+        // bytes that are only still in memory because the window kept them.
+        let mut seed = 1u32;
+        let mut ops: Vec<Op> = (0..40_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                Op::Literal((seed >> 16) as u8)
+            })
+            .collect();
+        for _ in 0..1_000 {
+            ops.push(Op::Match {
+                len: 258,
+                distance: WINDOW,
+            });
+        }
+        ops.push(Op::Match {
+            len: 3,
+            distance: 1,
+        });
+        let (gz, data) = Encoder::member(&ops);
+        assert!(data.len() > 2 * FLUSH_AT);
+
+        let mut out = Vec::new();
+        assert_eq!(gunzip_to(&gz, &mut out).unwrap(), data.len() as u64);
+        assert!(out == data, "streamed output differs");
+
+        // A second member is checked on its own: its CRC and length restart, and it may
+        // not reach back into the first member's output.
+        let (hello, _) = Encoder::member(&[Op::Literal(b'h'), Op::Literal(b'i')]);
+        let two = [gz.clone(), hello].concat();
+        assert_eq!(gunzip(two.as_slice()).unwrap().len(), data.len() + 2);
+        let (reach_back, _) = Encoder::member(&[Op::Match {
+            len: 3,
+            distance: 1,
+        }]);
+        let err = gunzip([gz, reach_back].concat().as_slice()).unwrap_err();
+        assert!(err.to_string().contains("distance"), "{err}");
     }
 
     #[test]

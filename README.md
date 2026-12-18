@@ -24,7 +24,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   scripted fake registry and TLS against a loopback rustls server. An opt-in end-to-end
   test (`cargo test --test live_registry -- --ignored`) pulls `alpine:3.21` and the
   multi-layer `python:3.13-alpine3.21` from Docker Hub rootlessly and checks the results.
-  Both passed locally on 2026-12-18 (about 21 s together). CI runs them too, but no CI
+  Both passed locally on 2026-12-18 (about 20 s together, last run after layers began
+  streaming to disk). CI runs them too, but no CI
   pass has been seen from here yet.
   `run` doesn't read `image.json` (`Cmd`, `Env`) yet.
 - Unit tests cover argument parsing, the `Spec` struct, image-reference parsing,
@@ -36,7 +37,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   registry pull flow against a scripted fake registry (token, expired-token refresh, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
-  decoding (checked against a `.tar.gz` written by `cargo package`) and unpacking
+  decoding (checked against a `.tar.gz` written by `cargo package`, and a ~300 KB stream of
+  full-32 KiB back-references decoded through the streaming window) and unpacking
   layer tarballs into a temp directory (including file, directory and symlink mtimes, and
   owners: our own ids applied with setuid kept, others' ids skipped without root, and `user.*`
   xattrs, including binary values, with root-only ones skipped without root; FIFOs, and
@@ -96,9 +98,9 @@ image, unpack it, run it isolated with limits and networking.
     A lower layer's read-only directory (e.g. `0o555`) is made writable while a later layer
     adds, replaces or whites out entries inside it, then gets its mode back, so rootless
     pulls don't fail with `EACCES` where root would pass.
-  - `gzip` — `gunzip` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
-    concatenated members) and checks CRC-32 and length, so `tar+gzip` layers can be passed to
-    `unpack`. Buffers the whole layer in memory for now.
+  - `gzip` — `gunzip_to` decodes gzip/DEFLATE (stored, fixed and dynamic Huffman blocks,
+    concatenated members) into any `io::Write`, keeping only DEFLATE's 32 KiB window of
+    output in memory, and checks CRC-32 and length. The compressed input is still a slice.
   - `digest` — std-only SHA-256 (`Sha256` is an `io::Write`, so a blob can be hashed as it
     streams) and `verify(digest, bytes)`, which checks a downloaded blob against its
     descriptor's `sha256:` digest. sha512 digests are refused for now.
@@ -115,7 +117,9 @@ image, unpack it, run it isolated with limits and networking.
     request), picks `linux/<host arch>` from an index and returns the
     config and layer descriptors; `blob` downloads one and checks its size and digest; `pull`
     fetches the config, then applies every layer to a rootfs (gzip or plain tar by media type,
-    zstd refused) once its uncompressed bytes match the config's `diff_id`. Follows
+    zstd refused) once its uncompressed bytes match the config's `diff_id`. The uncompressed
+    tar is hashed while it streams to a staging file (`<rootfs>.layer.tar`, beside the
+    rootfs, removed afterwards), so peak memory is about one compressed layer. Follows
     redirects (at most 5, never https -> http) and sends the token only to the registry host,
     not to the CDN a blob redirects to. Loopback registries use `http://`, everything else
     `https://`.
@@ -137,7 +141,8 @@ image, unpack it, run it isolated with limits and networking.
   (token, index, verified blobs), the `pull` command, and saving the image config with
   `diff_id` checks, restoring file/dir/symlink mtimes, owners and xattrs, FIFOs and device
   nodes, a DNS-lookup timeout, Happy Eyeballs connects, refreshing expired pull tokens, and
-  rootless writes into lower layers' read-only directories done; the opt-in live Docker Hub
+  rootless writes into lower layers' read-only directories, and streaming each decompressed
+  layer to a staging file instead of memory done; the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
   unformatted code; M2 closes once a CI run on `main` is seen green)
