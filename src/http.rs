@@ -6,8 +6,10 @@
 //! Every request sends `Connection: close`, so there is no keep-alive state to track.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -16,7 +18,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 /// Cap on the status line plus headers: a hostile server cannot make us buffer forever.
 const MAX_HEAD: u64 = 64 * 1024;
 
-/// Connect timeout per address, and the longest a read or write may sit idle.
+/// Name-resolution and per-address connect timeout, and the longest a read or write may sit
+/// idle.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An `http(s)://host[:port]/path?query` URL, split the way a request needs it.
@@ -201,13 +204,55 @@ fn tls_config(roots: RootCertStore) -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
-/// Connects to the first reachable address of `url`, with a bounded connect and idle
-/// read/write timeouts, so a blackholed registry fails instead of hanging the pull.
+/// Resolves `host:port` within `timeout`, so a dead DNS server fails the pull instead of
+/// hanging it.
+fn resolve(host: &str, port: u16, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
+    resolve_with(host, port, timeout, |h, p| {
+        (h, p).to_socket_addrs().map(Iterator::collect)
+    })
+}
+
+/// Runs the blocking `lookup` on a helper thread and waits at most `timeout` for it.
 ///
-/// shortcut: name resolution itself has no timeout (std's resolver is blocking).
+/// std's resolver (`getaddrinfo`) cannot be cancelled, so on timeout the helper thread is
+/// left to finish on its own; its late answer is dropped with the channel.
+fn resolve_with<F>(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    lookup: F,
+) -> io::Result<Vec<SocketAddr>>
+where
+    F: FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let name = host.to_string();
+    thread::Builder::new()
+        .name("rcontainer-resolve".into())
+        .spawn(move || {
+            // The receiver is gone if we already timed out; nothing to do then.
+            let _ = tx.send(lookup(&name, port));
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result.map_err(|e| io::Error::new(e.kind(), format!("resolve {host}: {e}"))),
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "resolve {host}: no answer within {}s",
+                timeout.as_secs_f32()
+            ),
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(format!(
+            "resolve {host}: resolver thread died"
+        ))),
+    }
+}
+
+/// Connects to the first reachable address of `url`, with bounded name resolution, connect
+/// and idle read/write timeouts, so a blackholed registry fails instead of hanging the pull.
 fn connect(url: &Url) -> io::Result<TcpStream> {
     let mut last = None;
-    for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
+    for addr in resolve(&url.host, url.port, IO_TIMEOUT)? {
         match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
             Ok(tcp) => {
                 tcp.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -285,7 +330,49 @@ fn invalid(msg: String) -> io::Error {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn resolve_gives_up_on_a_hung_resolver() {
+        let start = Instant::now();
+        let err = resolve_with("stuck.example", 443, Duration::from_millis(50), |_, _| {
+            thread::sleep(Duration::from_secs(5));
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("stuck.example"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn resolve_passes_through_answers_and_errors() {
+        let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let ok = resolve_with("r", 5000, Duration::from_secs(5), move |h, p| {
+            assert_eq!((h, p), ("r", 5000));
+            Ok(vec![addr])
+        });
+        assert_eq!(ok.unwrap(), vec![addr]);
+
+        let err = resolve_with("nx.invalid", 80, Duration::from_secs(5), |_, _| {
+            Err(io::Error::new(io::ErrorKind::NotFound, "no such host"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("resolve nx.invalid"), "{err}");
+
+        let err = resolve_with("boom", 80, Duration::from_secs(5), |_, _| {
+            panic!("resolver bug")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("thread died"), "{err}");
+    }
+
+    #[test]
+    fn resolve_returns_ip_literals_without_network() {
+        let addrs = resolve("127.0.0.1", 5000, IO_TIMEOUT).unwrap();
+        assert_eq!(addrs, vec!["127.0.0.1:5000".parse().unwrap()]);
+    }
 
     fn read(raw: &str) -> io::Result<Response> {
         read_response(raw.as_bytes())

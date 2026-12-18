@@ -29,7 +29,8 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   registry auth-challenge parsing, JSON and image index/manifest parsing, layer
   whiteout/path classification, SHA-256 blob digests (FIPS 180-4 vectors and `sha256sum`),
   HTTP/1.1 request/response handling (including `GET`s against loopback HTTP and HTTPS
-  servers, and refusing untrusted or misnamed certificates), the
+  servers, refusing untrusted or misnamed certificates, and giving up on a hung name
+  lookup), the
   registry pull flow against a scripted fake registry (token, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
   anything is written), gzip/DEFLATE
@@ -88,7 +89,8 @@ image, unpack it, run it isolated with limits and networking.
     refused), responses with `Content-Length`, `chunked` or read-to-EOF bodies, and a 64 KiB cap
     on the header section. `get` speaks plain `http://` over `TcpStream` and `https://` over
     rustls (TLS 1.2/1.3, Mozilla roots via `webpki-roots`, host name checked), with 30 s
-    connect and idle read/write timeouts. It doesn't follow redirects; `registry` does.
+    name-resolution (lookup on a helper thread), connect and idle read/write timeouts. It
+    doesn't follow redirects; `registry` does.
   - `registry` — the v2 fetch flow for one `Reference`: `resolve` gets the manifest (anonymous
     Bearer token on the first 401), picks `linux/<host arch>` from an index and returns the
     config and layer descriptors; `blob` downloads one and checks its size and digest; `pull`
@@ -113,7 +115,8 @@ image, unpack it, run it isolated with limits and networking.
   classification, layer-tar unpacking, gzip decoding, index/manifest parsing, sha256
   blob verification, an HTTP/1.1 client with TLS (rustls), the registry fetch flow
   (token, index, verified blobs), the `pull` command, and saving the image config with
-  `diff_id` checks, and restoring file/dir/symlink mtimes done; an opt-in live Docker Hub
+  `diff_id` checks, restoring file/dir/symlink mtimes, and a DNS-lookup timeout done; an
+  opt-in live Docker Hub
   pull test is wired into CI, and M2 closes once it passes there)
 - M3 — cgroups v2 limits (memory, cpu, pids)
 - M4 — overlayfs rootfs + `pivot_root`; networking (net namespace, veth pair, bridge, NAT)
