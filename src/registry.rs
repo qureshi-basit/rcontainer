@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use crate::auth::{BearerChallenge, Challenge, Login};
 use crate::digest::{self, Digest};
@@ -40,6 +42,9 @@ const MAX_REDIRECTS: usize = 5;
 /// limit is instead its descriptor's `size`.
 const MAX_DOCUMENT: u64 = 4 << 20;
 
+/// Pauses before the second and third (last) attempt at a download that failed in transit.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+
 /// A pull session for one image reference. Holds the `Authorization` value once a 401 has
 /// said which scheme the registry wants.
 pub struct Registry<T> {
@@ -52,6 +57,8 @@ pub struct Registry<T> {
     /// The saved login: for the token endpoint, or for the registry itself when it asks for
     /// `Basic` (see [`crate::auth::docker_config_auth`]).
     credentials: Option<Login>,
+    /// `RETRY_DELAYS`, except in tests, which don't wait.
+    retry_delays: [Duration; 2],
 }
 
 impl Registry<HttpTransport> {
@@ -74,6 +81,7 @@ impl<T: Transport> Registry<T> {
             transport,
             authorization: None,
             credentials: None,
+            retry_delays: RETRY_DELAYS,
         }
     }
 
@@ -103,27 +111,55 @@ impl<T: Transport> Registry<T> {
         }
     }
 
-    /// Downloads a blob (config or layer) into memory; see [`Registry::blob_to`].
+    /// Downloads a blob (config or layer) into memory, retrying transient failures; see
+    /// [`Registry::blob_to`].
     pub fn blob(&mut self, d: &Descriptor) -> io::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        self.blob_to(d, &mut body)?;
-        Ok(body)
+        self.retrying(|reg| {
+            let mut body = Vec::new();
+            reg.blob_to(d, &mut body)?;
+            Ok(body)
+        })
+    }
+
+    /// Runs `attempt` up to three times, pausing in between, while it fails with an
+    /// [`is_transient`] error. A failed download may have written part of a body, so each
+    /// attempt must start with an empty sink of its own.
+    fn retrying<R>(
+        &mut self,
+        mut attempt: impl FnMut(&mut Self) -> io::Result<R>,
+    ) -> io::Result<R> {
+        for delay in self.retry_delays {
+            match attempt(self) {
+                Err(e) if is_transient(&e) => thread::sleep(delay),
+                done => return done,
+            }
+        }
+        let attempts = self.retry_delays.len() + 1;
+        attempt(self).map_err(|e| {
+            io::Error::new(e.kind(), format!("{e} (attempt {attempts} of {attempts})"))
+        })
     }
 
     /// Streams a blob into `out`, hashing it on the way, then checks its size and digest.
     /// A body longer than the descriptor's `size` is refused before the excess is read.
     ///
     /// On error `out` may hold some or all of the bytes, unverified: callers must discard it.
+    /// That is also why this makes a single attempt: it can't rewind `out` to retry.
     pub fn blob_to(&mut self, d: &Descriptor, out: &mut impl Write) -> io::Result<()> {
         let path = format!("/v2/{}/blobs/{}", self.reference.repository, d.digest);
         let mut hashing = Hashing::new(out, &d.digest)?;
         self.get(&path, "*/*", d.size, &mut hashing)
             .map_err(|e| io::Error::new(e.kind(), format!("blob {}: {e}", d.digest)))?;
+        // `get` refused anything longer, so this body was cut short. One sent without a length
+        // or chunks to check against just looks finished when the connection drops.
         if hashing.len != d.size {
-            return Err(invalid(format!(
-                "blob {}: got {} bytes, descriptor says {}",
-                d.digest, hashing.len, d.size
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "blob {}: got {} bytes, descriptor says {}",
+                    d.digest, hashing.len, d.size
+                ),
+            ));
         }
         digest::verify_hash(&d.digest, hashing.hash).map_err(invalid)
     }
@@ -140,6 +176,8 @@ impl<T: Transport> Registry<T> {
     /// downloads to `<rootfs>.layer.blob`, and the decompressed tar as it is written to
     /// `<rootfs>.layer.tar`. Both sit beside the rootfs (not in `/tmp`, which is often
     /// RAM-backed) and are removed afterwards.
+    ///
+    /// A download that fails in transit restarts from its first byte, up to three attempts.
     pub fn pull(&mut self, rootfs: &Path) -> io::Result<(Vec<u8>, usize)> {
         let (config_desc, layers) = self.resolve()?;
         let config = self.blob(&config_desc)?;
@@ -154,9 +192,14 @@ impl<T: Transport> Registry<T> {
         let staged_blob = Staged(staging_path(rootfs, "blob"));
         let staged_tar = Staged(staging_path(rootfs, "tar"));
         for (layer, diff_id) in layers.iter().zip(&diff_ids) {
-            let mut blob = staged_blob.create()?;
-            self.blob_to(layer, &mut blob)?;
-            blob.rewind()?;
+            let blob = self.retrying(|reg| {
+                // Reopened each time: the digest covers one attempt's bytes, so it would pass
+                // even if they were appended to a failed attempt's.
+                let mut blob = staged_blob.create()?;
+                reg.blob_to(layer, &mut blob)?;
+                blob.rewind()?;
+                Ok(blob)
+            })?;
             let mut tar = staged_tar.create()?;
             let mut hashing = Hashing::new(&mut tar, diff_id)?;
             decompress(&layer.media_type, blob, &mut hashing)?;
@@ -184,11 +227,14 @@ impl<T: Transport> Registry<T> {
         Manifest::parse(body).map_err(invalid)
     }
 
-    /// `GET`s a small API document (manifest, index) into memory, capped at `MAX_DOCUMENT`.
+    /// `GET`s a small API document (manifest, index) into memory, capped at `MAX_DOCUMENT`,
+    /// retrying transient failures.
     fn document(&mut self, path: &str, accept: &str) -> io::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        self.get(path, accept, MAX_DOCUMENT, &mut body)?;
-        Ok(body)
+        self.retrying(|reg| {
+            let mut body = Vec::new();
+            reg.get(path, accept, MAX_DOCUMENT, &mut body)?;
+            Ok(body)
+        })
     }
 
     /// `GET`s an API path, streaming a 200 body into `sink`. On a 401, logs in the way the
@@ -238,7 +284,7 @@ impl<T: Transport> Registry<T> {
         }
         // Another 2xx (say 206) may already have streamed into `sink`; the caller discards it.
         if resp.status != 200 {
-            return Err(io::Error::other(format!("GET {url}: HTTP {}", resp.status)));
+            return Err(http_error(&format!("GET {url}"), resp.status));
         }
         Ok(())
     }
@@ -284,10 +330,7 @@ impl<T: Transport> Registry<T> {
             (url, resp)
         };
         if resp.status != 200 {
-            return Err(io::Error::other(format!(
-                "token {url}: HTTP {}",
-                resp.status
-            )));
+            return Err(http_error(&format!("token {url}"), resp.status));
         }
         let doc = std::str::from_utf8(&body)
             .map_err(|_| invalid("token response is not UTF-8".into()))
@@ -353,6 +396,33 @@ impl<T: Transport> Registry<T> {
         }
         Err(invalid(format!("more than {MAX_REDIRECTS} redirects")))
     }
+}
+
+/// The error for an unexpected status. Server-side failures get a kind that [`is_transient`]
+/// recognises. 429 doesn't: Docker Hub's pull limit lasts hours, not seconds.
+fn http_error(what: &str, status: u16) -> io::Error {
+    let kind = match status {
+        500 | 502 | 503 | 504 => io::ErrorKind::ResourceBusy,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, format!("{what}: HTTP {status}"))
+}
+
+/// Whether the same request may well succeed in a moment: the connection broke or stalled, or
+/// the server failed. Wrong content (`InvalidData`, which includes bad certificates), a
+/// refused connection and other statuses would most likely just repeat.
+fn is_transient(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | UnexpectedEof
+            | TimedOut
+            | WouldBlock // a socket read timeout on Linux
+            | ResourceBusy // a 5xx, see `http_error`
+    )
 }
 
 /// Refuses `url` when it is plain http to a non-loopback host: a password or identity token
@@ -530,7 +600,10 @@ mod tests {
             r
         };
         let reference = Reference::parse(reference).unwrap();
-        Registry::with_transport(reference, transport)
+        Registry {
+            retry_delays: [Duration::ZERO; 2],
+            ..Registry::with_transport(reference, transport)
+        }
     }
 
     fn descriptor_json(media_type: &str, body: &[u8]) -> String {
@@ -772,6 +845,70 @@ mod tests {
         assert!(err.to_string().contains("digest mismatch"), "{err}");
         assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 0);
         assert_no_staged_files(&tmp.0);
+    }
+
+    #[test]
+    fn pull_restarts_downloads_that_break_in_transit() {
+        use crate::unpack::tests::TempDir;
+
+        let ids = true_diff_ids();
+        let (reg, config) = two_layer_registry([&ids[0], &ids[1]]);
+        let [base, upper] = layer_blobs();
+        let base_digest = digest::sha256_digest(&base);
+        let upper_digest = digest::sha256_digest(&upper);
+        let mut transport = reg.transport;
+        let mut calls = 0;
+        // Every odd request fails, each URL in its own way; its retry then succeeds.
+        let flaky =
+            move |url: &Url, h: &[(&str, &str)], form: Option<&[u8]>, max, sink: &mut dyn Write| {
+                calls += 1;
+                if calls % 2 == 0 {
+                    return transport(url, h, form, max, sink);
+                }
+                if url.target.ends_with(&base_digest) {
+                    // Half the layer reaches the staging file before the connection drops.
+                    sink.write_all(&base[..base.len() / 2])?;
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                if url.target.ends_with(&upper_digest) {
+                    // A read-to-EOF body cut short: the transport sees nothing wrong.
+                    sink.write_all(&upper[..upper.len() / 2])?;
+                    return resp(200, &[], b"");
+                }
+                resp(503, &[], b"")
+            };
+        let mut reg = Registry {
+            retry_delays: [Duration::ZERO; 2],
+            ..Registry::with_transport(reg.reference, flaky)
+        };
+        let tmp = TempDir::new("pull-flaky");
+        assert_eq!(reg.pull(&tmp.0).unwrap(), (config, 2));
+        assert_no_staged_files(&tmp.0);
+        assert_eq!(
+            std::fs::read_to_string(tmp.0.join("etc/motd")).unwrap(),
+            "pulled\n"
+        );
+    }
+
+    #[test]
+    fn retries_only_transient_failures_and_not_forever() {
+        // How many requests one `document` call makes when every one fails the same way.
+        let attempts = |fail: fn() -> io::Result<Response>| {
+            let log = Log::default();
+            let mut reg = fake("localhost:5000/app", &log, move |_, _| fail());
+            let err = reg.document("/v2/x", "*/*").unwrap_err().to_string();
+            let n = log.borrow().len();
+            assert_eq!(err.contains("(attempt 3 of 3)"), n == 3, "{err}");
+            n
+        };
+        assert_eq!(attempts(|| resp(503, &[], b"")), 3);
+        assert_eq!(attempts(|| Err(io::ErrorKind::TimedOut.into())), 3);
+        assert_eq!(attempts(|| Err(io::ErrorKind::WouldBlock.into())), 3);
+
+        assert_eq!(attempts(|| resp(404, &[], b"")), 1);
+        assert_eq!(attempts(|| resp(429, &[], b"")), 1);
+        assert_eq!(attempts(|| Err(io::ErrorKind::ConnectionRefused.into())), 1);
+        assert_eq!(attempts(|| Err(io::ErrorKind::InvalidData.into())), 1);
     }
 
     #[test]
