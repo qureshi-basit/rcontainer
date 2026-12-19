@@ -1336,3 +1336,38 @@ next to the `identitytoken`, so a reader that only looks at `auth` sends an empt
 **Next step**
 A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
 (cgroups v2: create a cgroup and set `memory.max` for `run`).
+
+## 2026-12-19 — M2: restart downloads that break in transit
+
+**What changed**
+- `Registry::pull` now tries each manifest, config and layer download up to three times (1 s,
+  then 4 s apart) when the connection drops or times out, or the server answers
+  500/502/503/504. Everything else still fails at once: 4xx, refused connections, bad
+  certificates, digest mismatches, and 429, because Docker Hub's pull limit lasts hours.
+- Bodies cut short are now reported as `UnexpectedEof`, not `InvalidData`, when a chunked body
+  ends mid-chunk or a blob without a `Content-Length` ends early. Otherwise they would count
+  as corrupt data and never be retried.
+- Fixed a race in `credential_helper_get`: a helper that answers and exits without reading
+  its stdin could make our write fail with `EPIPE`, and its valid answer was thrown away. It
+  showed up as a randomly failing unit test.
+- New tests: a pull where every request fails once (503, a reset halfway through a layer, a
+  silently truncated layer), which errors are retried and how often, truncated-body error
+  kinds, and the `EPIPE` made certain by overfilling the pipe. fmt, clippy `-D warnings` and
+  100 library unit tests pass. Not tried against a real flaky registry.
+
+**Why this step**
+M2 closes on a green CI run that pulls from Docker Hub. One dropped connection anywhere in that
+pull failed the run, and so could the helper test's race. The CI result itself couldn't be read
+from here.
+
+**Gotcha worth sharing**
+A verified digest doesn't mean the file on disk is right. The hash is computed as the bytes
+stream past, and each attempt starts a new hash. Reuse one file handle across attempts and the
+second download lands after the first one's partial bytes: the digest check passes, and the
+file is garbage. I broke the code that way on purpose. SHA-256 was happy, and the failure only
+surfaced later, as `deflate: distance reaches before start of data`. A retry has to reset the
+output along with the request.
+
+**Next step**
+A human checks the latest CI run on `main`. If it's green, mark M2 done and start M3
+(cgroups v2: create a cgroup and set `memory.max` for `run`).

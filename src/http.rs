@@ -473,8 +473,15 @@ fn read_chunked(r: &mut impl BufRead, max: u64, out: &mut dyn Write) -> io::Resu
         }
         let got = io::copy(&mut r.take(size), out)?;
         total += got;
-        if got != size || !read_line(&mut r.take(2))?.is_empty() {
-            return Err(invalid("truncated or malformed chunk".into()));
+        // Not InvalidData: a dropped connection is worth retrying, a malformed body isn't.
+        if got != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed mid-chunk",
+            ));
+        }
+        if !read_line(&mut r.take(2))?.is_empty() {
+            return Err(invalid("malformed chunk".into()));
         }
     }
 }
@@ -782,6 +789,15 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 1", // headers never end
         ] {
             assert!(read(bad).is_err(), "accepted {bad:?}");
+        }
+        // A dropped connection is told apart from bad bytes, so `registry` can retry it.
+        for cut in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi",
+        ] {
+            let kind = read(cut).unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::UnexpectedEof, "{cut:?}");
         }
         // An endless header section stops at MAX_HEAD instead of eating memory.
         let endless = format!("HTTP/1.1 200 OK\r\nX: {}", "a".repeat(MAX_HEAD as usize));

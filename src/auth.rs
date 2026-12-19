@@ -145,7 +145,11 @@ pub fn credential_helper_get(
             stdout.trim()
         )));
     }
-    written?;
+    match written {
+        // It answered and exited without reading the URL; the answer is what counts.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        r => r?,
+    }
     helper_output_auth(&stdout).map_err(|e| std::io::Error::other(format!("{name} get: {e}")))
 }
 
@@ -561,6 +565,13 @@ read url; printf '{"ServerURL":"%s","Username":"%s","Secret":"pw"}' "$url" "$url
         assert_eq!(
             credential_helper_get(token.as_os_str(), "x").unwrap(),
             Some(Login::IdentityToken("refresh".into()))
+        );
+        // That helper never reads stdin. Overfilling the pipe (64 KiB) makes the EPIPE certain
+        // instead of a race with its exit; its answer still counts.
+        assert!(
+            credential_helper_get(token.as_os_str(), &"x".repeat(1 << 20))
+                .unwrap()
+                .is_some()
         );
 
         let broken = script("broken", "echo 'keychain locked'; exit 1");

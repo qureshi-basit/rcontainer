@@ -18,7 +18,9 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   downloads the image config and each layer, checks every blob's digest, gunzips each layer,
   checks the result against the config's `rootfs.diff_ids` and unpacks it (whiteouts
   applied) into `<dir>/rootfs`, then saves the config as `<dir>/image.json`. `<dir>` must
-  be missing or empty. Loopback registries (e.g. a local
+  be missing or empty. A download that breaks in transit (connection dropped or timed out,
+  HTTP 500/502/503/504) is restarted, up to three attempts; other errors, including 429
+  rate limits, fail at once. Loopback registries (e.g. a local
   `registry:2` at `localhost:5000/...`, `127.0.0.1:5000/...` or `[::1]:5000/...`) are
   reached over plain HTTP, all others over HTTPS
   (rustls, certificates checked against Mozilla's roots). The flow is tested against a
@@ -51,7 +53,7 @@ Dual-licensed under MIT or Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).
   lookup, and connecting past a blackholed address without waiting out its timeout), the
   registry pull flow against a scripted fake registry (token, logged-in token, identity-token exchange, `Basic`-only login, expired-token refresh, index, redirects, and a
   two-layer gzip + plain-tar pull with a whiteout, and a `diff_id` mismatch caught before
-  anything is written), gzip/DEFLATE
+  anything is written, and downloads that break partway being restarted), gzip/DEFLATE
   decoding (checked against a `.tar.gz` written by `cargo package`, and a ~300 KB stream of
   full-32 KiB back-references decoded through the streaming window, and input fed one byte
   per `read`) and unpacking
@@ -150,7 +152,8 @@ image, unpack it, run it isolated with limits and networking.
     zstd refused) once its uncompressed bytes match the config's `diff_id`. The compressed
     blob and the uncompressed tar are each hashed while they stream to a staging file
     (`<rootfs>.layer.blob` and `<rootfs>.layer.tar`, beside the rootfs, removed afterwards),
-    so memory use doesn't grow with layer size. Follows
+    so memory use doesn't grow with layer size. Documents and blobs that fail in transit are
+    fetched again from the first byte (three attempts, 1 s and 4 s apart). Follows
     redirects (at most 5, never https -> http) and sends the token only to the registry host,
     not to the CDN a blob redirects to. Loopback registries use `http://`, everything else
     `https://`.
@@ -186,7 +189,8 @@ image, unpack it, run it isolated with limits and networking.
   and pulling private images with `docker login`'s saved credentials, including from
   registries that only ask for HTTP `Basic` (both fake-registry tested), and reading logins
   from Docker credential helpers (tested with fake helper scripts), and trading OAuth
-  identity tokens for pull tokens (fake token server only), done;
+  identity tokens for pull tokens (fake token server only), and restarting downloads that
+  break in transit (fake registry only), done;
   the opt-in live Docker Hub
   pull tests (single-layer `alpine:3.21` and multi-layer `python:3.13-alpine3.21`) pass
   locally without root and are wired into CI, which now also fails on clippy warnings and
